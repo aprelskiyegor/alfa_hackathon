@@ -1,0 +1,15 @@
+{
+  "phase": "green",
+  "command": [
+    "/Users/egoraprelsky/Desktop/coding/alfa_hackathon/.venv/bin/python",
+    "-m",
+    "pytest",
+    "tests/test_families.py",
+    "-q",
+    "--tb=short"
+  ],
+  "cwd": "/Users/egoraprelsky/.codex/worktrees/parallel-families/alfa_hackathon",
+  "returncode": 0,
+  "output": "..............                                                           [100%]\n=============================== warnings summary ===============================\ntests/test_families.py::test_sklearn_families_handle_mixed_categorical_types_and_infinities[classification-Linear]\n  /Users/egoraprelsky/Desktop/coding/alfa_hackathon/.venv/lib/python3.12/site-packages/sklearn/linear_model/_sag.py:349: ConvergenceWarning: The max_iter was reached which means the coef_ did not converge\n    warnings.warn(\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n14 passed, 1 warning in 2.40s\n",
+  "seconds": 2.636
+}
