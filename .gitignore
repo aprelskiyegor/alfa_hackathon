@@ -1,0 +1,13 @@
+.venv/
+.idea/
+__pycache__/
+*.pyc
+.env
+.env.*
+!.env.example
+runs/
+dist/
+**/submission.csv
+*.joblib
+.pytest_cache/
+.uv-cache/
