@@ -16,6 +16,7 @@ class TaskSpec(BaseModel):
     metric: Literal['rmse', 'mae', 'r2', 'macro_f1', 'weighted_f1', 'f1', 'accuracy', 'roc_auc', 'log_loss']
     classes: list
     positive_class: object = None
+    positive_class_source: str = 'sorted_default'
 
     @model_validator(mode='after')
     def consistent(self):
@@ -25,6 +26,8 @@ class TaskSpec(BaseModel):
             raise ValueError('Категории вне схемы признаков')
         if (self.metric in {'rmse', 'mae', 'r2'}) != (self.task_type == 'regression'):
             raise ValueError('Метрика не соответствует типу задачи')
+        if self.metric in {'f1', 'roc_auc', 'log_loss'} and (len(self.classes) != 2 or self.positive_class not in self.classes):
+            raise ValueError('Бинарной метрике необходим positive_class из двух классов')
         return self
 
 

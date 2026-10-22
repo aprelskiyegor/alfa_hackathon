@@ -159,7 +159,9 @@ class PreparedModel:
 
     def fit(self, X, y, fixed_iterations=None):
         from .validation import inner_split
+        from .decisions import LABEL_METRICS, tune_decision
         self.decision_weights_, self.calibration_ = None, None
+        self.decision_threshold_ = None
         self.best_iteration_ = fixed_iterations
         self.inner_strategy_ = None
         self.early_stopping_error_ = None
@@ -175,28 +177,14 @@ class PreparedModel:
                 self.early_stopping_error_ = str(error)
                 self.best_iteration_ = None
         if (self.candidate['decision'] == 'macro_calibrated' and self.context['task_type'] == 'classification'
+                and self.context['metric'] in LABEL_METRICS
                 and len(X) >= 100 and pd.Series(y).value_counts().min() >= 4):
             a, b = inner_split(X, y, self.context, self.seed+29, .2)
             self._fit_base(X.iloc[a], y.iloc[a])
             probabilities = self.predict_proba(X.iloc[b])
             classes = np.asarray(self.model.classes_)
-            truth = y.iloc[b]
-            weights = np.ones(len(classes))
-            best = f1_score(truth, classes[np.argmax(probabilities, axis=1)], average='macro', zero_division=0)
-            initial = best
-            for _ in range(2):
-                for j in range(len(classes)):
-                    winner = weights[j]
-                    for multiplier in [.5, .75, 1., 1.5, 2., 3.]:
-                        candidate_weights = weights.copy()
-                        candidate_weights[j] = multiplier
-                        score = f1_score(truth, classes[np.argmax(probabilities*candidate_weights, axis=1)], average='macro', zero_division=0)
-                        if score > best+1e-6:
-                            best, winner = score, multiplier
-                    weights[j] = winner
-            self.decision_weights_ = weights
-            self.calibration_ = {'rows': len(b), 'initial_macro_f1': float(initial), 'tuned_macro_f1': float(best),
-                                 'weights': {str(c): float(w) for c, w in zip(classes, weights)}}
+            self.decision_weights_, self.decision_threshold_, self.calibration_ = tune_decision(
+                self.context, y.iloc[b], probabilities, classes)
         self._fit_base(X, y)
         return self
 
@@ -319,6 +307,10 @@ class PreparedModel:
     def predict(self, X):
         frame = self._frame(X)
         prepared = self._prepare(frame)
+        if getattr(self, 'decision_threshold_', None) is not None:
+            positive = list(self.classes_).index(self.context['positive_class'])
+            values = self.model.predict_proba(prepared)[:, positive]
+            return np.where(values >= self.decision_threshold_, self.classes_[positive], self.classes_[1-positive])
         if self.decision_weights_ is not None:
             return self.classes_[np.argmax(self.model.predict_proba(prepared)*self.decision_weights_, axis=1)]
         prediction = np.asarray(self.model.predict(prepared)).reshape(-1)

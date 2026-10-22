@@ -95,7 +95,7 @@ def run(config):
     from .llm import PendingResearch
     started = getattr(config, 'process_started', None) or time.monotonic()
     deadline = started + config.time_budget
-    task, train, test, _ = load_task(config.task, config.target, config.task_type, config.metric)
+    task, train, test, _ = load_task(config.task, config.target, config.task_type, config.metric, getattr(config, 'positive_class', None))
     root = Path(config.run_dir).resolve() if config.run_dir else task.path.parent / 'runs' / (time.strftime('%Y%m%d-%H%M%S')+'-'+str(os.getpid()))
     if root.exists() and any(root.iterdir()):
         raise ValueError('Каталог запуска уже используется')
@@ -155,8 +155,13 @@ def run(config):
             offset += len(b)
         if len(predictions) != offset:
             raise ValueError('Число OOF-прогнозов не совпадает с планом')
-        return ({k: float(np.mean([m[k] for m in metrics_by_fold])) for k in metrics_by_fold[0]},
-                diagnostics, [m[task.metric] for m in metrics_by_fold])
+        from .evaluation import validation_summary
+        boundaries = np.cumsum([0]+[len(b) for _, b in folds])
+        selected, summary = validation_summary(context, [train[task.target].iloc[b].to_numpy() for _, b in folds],
+            [predictions[boundaries[i]:boundaries[i+1]] for i in range(len(folds))],
+            [b for _, b in folds], getattr(config, 'selection_score', 'fold_mean'))
+        diagnostics['validation_summary'] = summary
+        return selected, diagnostics, [m[task.metric] for m in metrics_by_fold]
 
     fallback = []
     for a, b in folds:
@@ -266,7 +271,8 @@ def run(config):
                 result.update(status='ok', score=score, metrics=metrics, fold_scores=fold_scores, diagnostic=diagnostics,
                               accepted=accepted, train_seconds=worker['train_seconds'], importance=worker['importance'],
                               max_fold_fit_seconds=worker['max_fold_fit_seconds'],
-                              best_iterations=worker['best_iterations'], inner_strategy=worker['inner_strategy'])
+                              best_iterations=worker['best_iterations'], inner_strategy=worker['inner_strategy'],
+                              calibration=worker.get('calibration'), early_stopping_error=worker.get('early_stopping_error'))
                 write_json(trial_root / 'evaluation.json', {'metrics': metrics, 'diagnostic': diagnostics, 'fold_scores': fold_scores})
                 if source == 'llm':
                     successful_llm += 1

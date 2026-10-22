@@ -47,6 +47,7 @@ def initial_candidates(task_type):
 
 
 def strong_candidates(task, profile):
+    simple = [{'family': 'linear', 'hypothesis': 'Линейная модель проверит простую структуру данных'}] if profile['train_shape'][0] <= 5000 and not profile.get('time_column') else []
     if task.task_type == 'regression':
         ops = []
         keys = profile.get('entity_candidates', [])
@@ -68,13 +69,13 @@ def strong_candidates(task, profile):
         if profile['target_quantiles']['0.0'] > 0:
             result.append({'family': 'lightgbm', 'target_transform': 'gamma', 'operations': ops,
                            'hypothesis': 'Gamma для положительного таргета — проверяемая альтернатива'})
-        return result
+        return simple + result
     calibration = [{'family': 'extra_trees', 'decision': 'macro_calibrated', 'hypothesis': 'Поправки решений ExtraTrees по внутренней calibration'}] if task.metric in {'macro_f1', 'f1'} else []
-    return calibration + [{'family': 'lightgbm', 'params': {'class_weight': weight, 'num_leaves': leaves},
+    return simple + calibration + [{'family': 'lightgbm', 'params': {'class_weight': weight, 'num_leaves': leaves},
              'hypothesis': 'Веса классов и сложность дерева для '+task.metric}
             for weight, leaves in [('balanced', 31), (None, 63)]] + [
             {'family': 'extra_trees', 'params': {'class_weight': 'balanced'}, 'hypothesis': 'Балансировка ExtraTrees'},
-            {'family': 'lightgbm', 'decision': 'macro_calibrated', 'hypothesis': 'Внутренняя настройка решений для Macro F1'},
+            *([{'family': 'lightgbm', 'decision': 'macro_calibrated', 'hypothesis': 'Внутренняя настройка решений для целевой метрики'}] if task.metric in {'f1', 'macro_f1', 'weighted_f1', 'accuracy'} else []),
             {'family': 'catboost', 'params': {'auto_class_weights': 'SqrtBalanced'}, 'hypothesis': 'CatBoost с умеренной балансировкой'}]
 
 

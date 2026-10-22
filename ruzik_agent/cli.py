@@ -27,6 +27,8 @@ def parser():
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--target")
     p.add_argument("--metric", choices=sorted(METRICS))
+    p.add_argument("--positive-class", help="Метка положительного класса для binary F1/ROC AUC/LogLoss")
+    p.add_argument("--selection-score", choices=['fold_mean', 'pooled', 'primary'], default='fold_mean')
     p.add_argument("--task-type", choices=["classification", "regression"])
     p.add_argument("--split", choices=["auto", "random"], default="auto")
     group = p.add_mutually_exclusive_group()

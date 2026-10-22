@@ -10,7 +10,8 @@ def main():
     args = parser.parse_args()
     reports = [json.loads((Path(run) / "report.json").read_text()) for run in args.runs]
     signatures = {(tuple(f["fingerprint"] for f in r["split"].get("folds", [r["split"]])),
-                   r["split"]["input_fingerprint"], r["task"]["metric"], r["task"]["target"]) for r in reports}
+                   r["split"]["input_fingerprint"], r["task"]["metric"], r["task"]["target"],
+                   str(r['task'].get('positive_class')), r['config'].get('selection_score', 'fold_mean')) for r in reports}
     if len(signatures) != 1:
         parser.error("Разные данные, split, target или метрика: прямое сравнение некорректно")
     print("run\tmetric\tscore\tseconds\tllm_tokens\tstatus")

@@ -31,6 +31,7 @@ extra_trees: n_estimators(20..2500),max_depth,min_samples_leaf,max_features,clas
 linear: C,class_weight для classification, alpha для regression.
 Для Macro F1 исследуй редкие классы, веса, регуляризацию и ошибки по классам; Accuracy вторична.
 decision=macro_calibrated подбирает поправки к вероятностям на отдельной внутренней calibration-выборке
+по точной primary label-метрике (binary F1 использует task.positive_class).
 из training части и затем переобучает модель на всей training части. Основной holdout не участвует
 в подборе поправок. Это требует примерно двойного времени обучения; проверяй, помогает ли.
 Для RMSE оценивай исходную шкалу и хвост ошибок. Ожидаемый эффект — гипотеза, а не факт.

@@ -71,6 +71,8 @@ uv pip install --python .venv/bin/python -r requirements-mvp.txt
   полностью не распознаются.
 - Метрика отчёта — среднее значений по фолдам, без смешения повторных строк.
   Диагностика ошибок приводится для первого/последнего временного фолда.
+  JSON также содержит pooled/primary metrics и повторные validation records.
+  `--selection-score fold_mean|pooled|primary` фиксирует критерий до поиска.
 - CatBoost и LightGBM выбирают число итераций на внутреннем split training.
   Затем переобучаются на всей training-части; основной fold не участвует в ES.
   Финальный refit использует медиану выбранных чисел итераций.
@@ -80,6 +82,10 @@ uv pip install --python .venv/bin/python -r requirements-mvp.txt
   Предсказание ExtraTrees последовательное для воспроизводимости ties.
 - Коррекция Macro F1 использует внутреннюю calibration с соблюдением
   времени/групп, не внешний holdout.
+  Binary F1 оптимизируется отдельно, точным поиском порога положительного
+  класса. `--positive-class LABEL` или строка `positive_class: LABEL` в task.md
+  задаёт класс явно; иначе сохраняется последний сортированный класс с
+  записью источника выбора. Для вероятностных метрик калибровка меток отключена.
 
 ## Возможности исследователя
 
@@ -136,10 +142,11 @@ RSS сэмплируется и не является жёсткой OS-квот
 
 ## Проверки и сборка
 
-План дальнейшей оценки качества на разных датасетах и уточнения аудита:
-[GENERALIZATION_PLAN_V4.md](docs/GENERALIZATION_PLAN_V4.md).
-Текущий benchmark_suite — smoke с внутренними validation scores; независимый
-внешний evaluator описан в плане и пока не реализован.
+План: [GENERALIZATION_PLAN_V4.md](docs/GENERALIZATION_PLAN_V4.md).
+Внешний evaluator реализован: benchmark_suite оценивает финальный CSV по
+отложенным меткам отдельно от internal CV. Поддержаны seeds, reference-модель,
+локальные CSV через manifest и проверка сопоставимости прогонов.
+Результаты 14 наборов: [GENERALIZATION_RESULTS_V5.md](docs/GENERALIZATION_RESULTS_V5.md).
 
 ```bash
 .venv/bin/python -m unittest discover -s tests -v

@@ -42,6 +42,8 @@ class Task:
     metric: str
     classes: list
     output_columns: list
+    positive_class: object = None
+    positive_class_source: str = 'sorted_default'
 
     def context(self):
         from .schemas import TaskSpec
@@ -49,10 +51,11 @@ class Task:
                 "features": self.features, "categories": self.categories,
                 "task_type": self.task_type, "metric": self.metric,
                 "classes": self.classes,
-                "positive_class": self.classes[-1] if len(self.classes) == 2 else None}).model_dump()
+                "positive_class": (self.positive_class if self.positive_class is not None else self.classes[-1]) if len(self.classes) == 2 else None,
+                "positive_class_source": self.positive_class_source}).model_dump()
 
 
-def load_task(path, target=None, task_type=None, metric=None):
+def load_task(path, target=None, task_type=None, metric=None, positive_class=None):
     path = Path(path).resolve()
     text = path.read_text(encoding="utf-8-sig")
     files = {name: str(resolve_file(path, name + ".csv", text))
@@ -116,7 +119,20 @@ def load_task(path, target=None, task_type=None, metric=None):
         raise ValueError("Для классификации требуется минимум два класса")
     if metric in PROBABILITY_METRICS | {"f1"} and len(classes) != 2:
         raise ValueError("Для ROC AUC, LogLoss и binary F1 в MVP нужны ровно два класса")
+    source = 'cli' if positive_class is not None else 'sorted_default'
+    if positive_class is None:
+        declared = re.findall(r'(?im)^\s*(?:positive_class|положительный класс)\s*[:=]\s*([^\n]+)', text)
+        if len(set(declared)) > 1:
+            raise ValueError('Противоречивые объявления positive_class')
+        if declared:
+            positive_class, source = declared[0].strip().strip('`\"\''), 'task'
+    if positive_class is not None:
+        matches = [c for c in classes if str(c) == str(positive_class)]
+        if len(classes) != 2 or len(matches) != 1:
+            raise ValueError('positive_class должен однозначно обозначать один из двух классов')
+        positive_class = matches[0]
     task = Task(path, text, files, target, ids, features, categories, task_type, metric, classes, template.columns.tolist())
+    task.positive_class, task.positive_class_source = positive_class, source
     return task, train, test, template
 
 
