@@ -187,13 +187,14 @@ class EndToEnd(unittest.TestCase):
             path = fixture(tmp)
             run = Path(tmp) / "run"
             env = {**os.environ, "OPENAI_API_KEY": "fake-local-only", "OPENAI_BASE_URL": url, "OPENAI_MODEL": "organizer-test"}
-            result = self.cli(path, run, ["--max-trials", "3"], env)
+            result = self.cli(path, run, ["--max-trials", "7"], env)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             report = json.loads((run / "report.json").read_text())
             self.assertEqual(report["status"], "completed")
-            self.assertEqual([r["status"] for r in report["experiments"]], ["ok", "error", "ok"])
-            self.assertEqual(report["final_fit"]["status"], "ok")
-            self.assertEqual(len(calls), 2)
+            llm_trials = [r for r in report["experiments"] if r["source"] == "llm"]
+            self.assertEqual([r["status"] for r in llm_trials][:2], ["error", "ok"])
+            self.assertEqual(report["final_fit"]["status"], "ok", report["final_fit"])
+            self.assertGreaterEqual(len(calls), 2)
             self.assertIn("absent", calls[1]["messages"][1]["content"])
             self.assertTrue((run / "report.html").exists())
             self.assertEqual(len(pd.read_csv(Path(tmp) / "submission.csv")), 3)
@@ -221,11 +222,11 @@ class EndToEnd(unittest.TestCase):
             path = fixture(tmp)
             run = Path(tmp) / "run"
             env = {**os.environ, "OPENAI_API_KEY": "fake", "OPENAI_BASE_URL": url, "OPENAI_MODEL": "organizer-test"}
-            result = self.cli(path, run, ["--max-trials", "3"], env)
+            result = self.cli(path, run, ["--max-trials", "7"], env)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             report = json.loads((run / "report.json").read_text())
             self.assertEqual(report["status"], "completed")
-            self.assertEqual(len(calls), 2)
+            self.assertGreaterEqual(len(calls), 2)
             self.assertIn("Исправь формат", calls[1]["messages"][1]["content"])
 
     def test_worker_timeout(self):
@@ -263,11 +264,22 @@ class EndToEnd(unittest.TestCase):
             extracted = root / "extracted"
             with ZipFile(first) as archive:
                 self.assertIn("solution.py", archive.namelist())
+                self.assertIn("requirements.txt", archive.namelist())
+                self.assertTrue(all('/' not in n for n in archive.namelist()))
                 self.assertFalse(any(n.endswith((".csv", ".env", ".joblib")) for n in archive.namelist()))
-                archive.extractall(extracted)
+                extracted.mkdir()
+                # Reproduce the platform's selective root-file copy exactly.
+                for name in archive.namelist():
+                    if '/' not in name and (name.endswith('.py') or name == 'requirements.txt'):
+                        (extracted / name).write_bytes(archive.read(name))
             task_root = root / "task"
             task_root.mkdir()
             path = fixture(task_root)
+            nested = task_root / 'input' / 'participants'
+            nested.mkdir(parents=True)
+            for file in task_root.glob('*.csv'):
+                file.rename(nested / file.name)
+            path.write_text('# Новая задача\n## Метрика\nMacro F1\n' + '\n'.join(f'`input/participants/{name}.csv`' for name in ['train', 'test', 'sample_submission', 'data_dictionary']))
             result = self.cli(path, root / "run", ["--offline", "--max-trials", "1"], entry=extracted / "solution.py")
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(len(pd.read_csv(task_root / "submission.csv")), 3)

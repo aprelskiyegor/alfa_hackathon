@@ -44,11 +44,12 @@ class Task:
     output_columns: list
 
     def context(self):
-        return {"target": self.target, "id_columns": self.ids,
+        from .schemas import TaskSpec
+        return TaskSpec.model_validate({"target": self.target, "id_columns": self.ids,
                 "features": self.features, "categories": self.categories,
                 "task_type": self.task_type, "metric": self.metric,
                 "classes": self.classes,
-                "positive_class": self.classes[-1] if len(self.classes) == 2 else None}
+                "positive_class": self.classes[-1] if len(self.classes) == 2 else None}).model_dump()
 
 
 def load_task(path, target=None, task_type=None, metric=None):

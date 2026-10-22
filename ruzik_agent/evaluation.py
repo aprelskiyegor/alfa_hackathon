@@ -38,3 +38,24 @@ def evaluate(context, y, pred):
     if not all(np.isfinite(v) for v in metrics.values()):
         raise ValueError("Невалидная метрика")
     return metrics, diagnostic
+
+
+def regression_segments(frame, target, pred, categories, time_column=None):
+    """Measured error concentration and stable, sufficiently large segments."""
+    import pandas as pd
+    truth = frame[target].to_numpy()
+    error = truth-np.asarray(pred)
+    squared = error**2
+    total = squared.sum()
+    tail = {str(q): float(np.sort(squared)[-max(1, int(len(error)*q)):].sum()/total) if total else 0.
+            for q in [.01, .05, .1]}
+    segments = []
+    for c in list(dict.fromkeys(categories + ([time_column] if time_column else [])))[:8]:
+        values = frame[c].fillna('__MISSING__').astype(str).to_numpy()
+        for label, count in pd.Series(values).value_counts().head(30).items():
+            if count < 20:
+                continue
+            mask = values == label
+            segments.append({'column': c, 'value': label, 'rows': int(count),
+                             'rmse': float(np.sqrt(squared[mask].mean())), 'bias': float(error[mask].mean())})
+    return {'squared_error_share': tail, 'worst_segments': sorted(segments, key=lambda v: -v['rmse'])[:12]}
