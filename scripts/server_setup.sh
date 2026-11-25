@@ -3,14 +3,21 @@
 #   bash ~/alfa_agent/scripts/server_setup.sh
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-PY312="$(command -v python3.12 || true)"
-if [ -z "$PY312" ]; then
-  if ! command -v uv >/dev/null; then curl -LsSf https://astral.sh/uv/install.sh | sh; export PATH="$HOME/.local/bin:$PATH"; fi
-  uv venv --python 3.12 "$HOME/venv"
-  PIP=(uv pip install --python "$HOME/venv/bin/python")
-else
-  [ -x "$HOME/venv/bin/python" ] || "$PY312" -m venv "$HOME/venv"
+if [ ! -x "$HOME/venv/bin/python" ]; then
+  if command -v python3.12 >/dev/null && python3.12 -m venv "$HOME/venv" 2>/dev/null; then
+    echo "venv: python3.12 -m venv"
+  else  # нет модуля venv/ensurepip — ставим uv
+    command -v uv >/dev/null || { curl -LsSf https://astral.sh/uv/install.sh | sh; }
+    export PATH="$HOME/.local/bin:$PATH"
+    rm -rf "$HOME/venv"; uv venv --python 3.12 "$HOME/venv"
+  fi
+fi
+if "$HOME/venv/bin/python" -m pip --version >/dev/null 2>&1; then
   PIP=("$HOME/venv/bin/python" -m pip install -q)
+else
+  export PATH="$HOME/.local/bin:$PATH"
+  command -v uv >/dev/null || { curl -LsSf https://astral.sh/uv/install.sh | sh; }
+  PIP=(uv pip install --python "$HOME/venv/bin/python")
 fi
 # Только то, что импортирует агент (полный requirements.txt тянет torch/autogluon — для прогона не нужны).
 "${PIP[@]}" numpy==1.26.4 scipy==1.12.0 pandas==2.2.3 pyarrow==19.0.1 joblib==1.4.2 threadpoolctl==3.6.0 \
