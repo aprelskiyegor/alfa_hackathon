@@ -135,7 +135,7 @@ SYSTEM_PROMPT = """Ты — ведущий ML-исследователь в ав
   "stop": false
 }
 Число экспериментов — не больше max_experiments из budget. "stop": true — только если идеи исчерпаны.
-Пиши analysis и hypothesis по-русски.""" % "\n".join(f"- {v}" for v in {**OPS_DOC, **TARGET_OPS_DOC}.values())
+Пиши analysis и hypothesis по-русски.""" % "\n".join(f"- {v}" for op, v in {**OPS_DOC, **TARGET_OPS_DOC}.items() if op != "custom")
 
 
 def _compact_profile(profile: dict, limit: int = 80) -> dict:

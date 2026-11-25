@@ -16,8 +16,8 @@ from agent_metrics import METRICS, normalize_metric
 class Task:
     task_dir: Path
     description: str
-    train_path: Path
-    test_path: Path
+    train_path: Path | None
+    test_path: Path | None
     sample_path: Path | None
     dictionary_path: Path | None
     id_col: str | None
@@ -29,6 +29,8 @@ class Task:
     cat_cols: list = field(default_factory=list)
     feature_cols: list = field(default_factory=list)
     dictionary: dict = field(default_factory=dict)
+
+    sample: pd.DataFrame | None = None
 
     @property
     def maximize(self) -> bool:
@@ -53,7 +55,7 @@ def _find_csv(task_dir: Path, text: str, stem: str) -> Path | None:
     return found[0] if found else None
 
 
-def _metric_from_text(text: str, task_type: str, n_classes: int) -> str:
+def _metric_from_text(text: str, task_type: str | None, n_classes: int) -> str | None:
     lower = text.lower()
     patterns = [
         ("rmsle", r"rmsle|root mean squared log"),
@@ -63,6 +65,7 @@ def _metric_from_text(text: str, task_type: str, n_classes: int) -> str:
         ("r2", r"\br2\b|r²|r\^2"),
         ("macro_f1", r"macro[\s_-]*f1|f1[\s_-]*macro|average=[\"']macro"),
         ("weighted_f1", r"weighted[\s_-]*f1|f1[\s_-]*weighted"),
+        ("average_precision", r"average[\s_-]+precision|\bpr[\s_-]*auc\b|\bap\b"),
         ("roc_auc", r"roc[\s_-]*auc|\bauc\b|gini"),
         ("log_loss", r"log[\s_-]*loss|logloss|cross[\s_-]*entropy"),
         ("accuracy", r"\baccuracy\b|точност"),
@@ -77,12 +80,14 @@ def _metric_from_text(text: str, task_type: str, n_classes: int) -> str:
             if m:
                 hits.append((m.start(), name))
         hits = [(pos, name) for pos, name in hits
-                if (METRICS[name].task_type == task_type)]
+                if task_type is None or METRICS[name].task_type == task_type]
         if hits:
             name = min(hits)[1]
             if name == "f1" and n_classes > 2:
                 name = "macro_f1"
             return name
+    if task_type is None:
+        return None
     if task_type == "regression":
         return "rmse"
     return "macro_f1" if n_classes > 2 else "roc_auc"
@@ -112,14 +117,10 @@ def _positive_class(text: str, classes: list, y: pd.Series):
     return min(classes, key=lambda c: (counts.get(str(c), 0), str(c)))
 
 
-def _sample_is_probability(sample_path, target) -> bool:
-    if sample_path is None:
+def _sample_is_probability(sample, target):
+    if sample is None or target not in sample.columns:
         return False
-    try:
-        values = pd.read_csv(sample_path, usecols=[target], nrows=1000)[target]
-    except (ValueError, KeyError):
-        return False
-    values = pd.to_numeric(values, errors="coerce").dropna()
+    values = pd.to_numeric(sample[target].iloc[:1000], errors="coerce").dropna()
     return bool(len(values)) and values.between(0, 1).all() and not np.allclose(values, values.round())
 
 
@@ -174,24 +175,23 @@ def _expand_dates(train: pd.DataFrame, test: pd.DataFrame, skip: set) -> list[st
     """Строковые даты -> числовые части. Возвращает имена исходных столбцов-дат."""
     found = []
     for c in train.columns:
-        if c in skip or c not in test.columns or train[c].dtype != object:
+        if c in skip or c not in test.columns or not (train[c].dtype == object or pd.api.types.is_datetime64_any_dtype(train[c])):
             continue
         sample = train[c].dropna().astype(str).head(500)
         if sample.empty or not sample.str.contains(r"\d{1,4}[-/.:]\d{1,2}").mean() > 0.9:
             continue
-        parsed = pd.to_datetime(sample, errors="coerce", format="mixed")
+        parsed = pd.to_datetime(sample, errors="coerce", format="mixed", utc=True)
         if parsed.notna().mean() < 0.9:
             continue
         found.append(c)
         for frame in (train, test):
-            d = pd.to_datetime(frame[c], errors="coerce", format="mixed")
-            frame[f"{c}__ts_days"] = (d - pd.Timestamp("1970-01-01")).dt.total_seconds() / 86400
+            d = pd.to_datetime(frame[c], errors="coerce", format="mixed", utc=True)
+            frame[f"{c}__ts_days"] = (d - pd.Timestamp("1970-01-01", tz="UTC")).dt.total_seconds() / 86400
             frame[f"{c}__year"] = d.dt.year
             frame[f"{c}__month"] = d.dt.month
             frame[f"{c}__day"] = d.dt.day
             frame[f"{c}__dow"] = d.dt.dayofweek
-            if (d.dt.hour.fillna(0) != 0).any():
-                frame[f"{c}__hour"] = d.dt.hour
+            frame[f"{c}__hour"] = d.dt.hour
             frame.drop(columns=[c], inplace=True)
     return found
 
@@ -227,21 +227,42 @@ def _expand_text(train: pd.DataFrame, test: pd.DataFrame, skip: set, top_words: 
     return found
 
 
-def discover(task_path: Path) -> tuple[Task, pd.DataFrame, pd.DataFrame]:
+def discover(task_path: Path, *, on_base=None, db_input=None) -> tuple[Task, pd.DataFrame, pd.DataFrame]:
     task_path = Path(task_path).resolve()
     task_dir = task_path.parent
     text = task_path.read_text(encoding="utf-8")
-    train_path = _find_csv(task_dir, text, "train")
-    test_path = _find_csv(task_dir, text, "test")
-    if train_path is None or test_path is None:
-        raise FileNotFoundError(f"Не найдены train/test CSV рядом с {task_path}")
+    from agent_db import enabled, read_task_tables
+
     sample_path = _find_csv(task_dir, text, "sample_submission")
     dictionary_path = _find_csv(task_dir, text, "data_dictionary")
-    train = pd.read_csv(train_path, low_memory=False)
-    test = pd.read_csv(test_path, low_memory=False)
     dictionary = _read_dictionary(dictionary_path)
+    sample = pd.read_csv(sample_path, dtype=str, keep_default_na=False) if sample_path else None
+    train_path = test_path = None
+    schema = {}
+    joins = []
+    if db_input is not None:
+        train, test, db_sample, schema = db_input
+        train, test = train.copy(), test.copy()
+        if sample is None:
+            sample = db_sample
+    elif enabled():
+        def checkpoint(train, test, template, tables):
+            if on_base is not None:
+                on_base(*discover(task_path, db_input=(train, test, template, tables)))
 
-    sample_cols = list(pd.read_csv(sample_path, nrows=5).columns) if sample_path else []
+        train, test, db_sample, schema, joins = read_task_tables(
+            database_template=sample is None, local_template=sample, on_base=checkpoint)
+        if sample is None:
+            sample = db_sample
+    else:
+        train_path = _find_csv(task_dir, text, "train")
+        test_path = _find_csv(task_dir, text, "test")
+        if train_path is None or test_path is None:
+            raise FileNotFoundError(f"Не найдены train/test CSV рядом с {task_path}")
+        train = pd.read_csv(train_path, low_memory=False)
+        test = pd.read_csv(test_path, low_memory=False)
+
+    sample_cols = list(sample.columns) if sample is not None else []
     id_col = None
     if sample_cols and sample_cols[0] in test.columns:
         id_col = sample_cols[0]
@@ -250,6 +271,9 @@ def discover(task_path: Path) -> tuple[Task, pd.DataFrame, pd.DataFrame]:
     for name, info in dictionary.items():
         if str(info.get("role", "")).lower() in {"id", "identifier"} and name in test.columns:
             id_col = name
+
+    if id_col and test_path is not None:
+        test[id_col] = pd.read_csv(test_path, usecols=[id_col], dtype=str, keep_default_na=False)[id_col]
 
     candidates = [c for c in train.columns if c not in test.columns and c != id_col]
     target = next((c for c in sample_cols[1:] if c in candidates), None)
@@ -264,7 +288,12 @@ def discover(task_path: Path) -> tuple[Task, pd.DataFrame, pd.DataFrame]:
     lower = text.lower()
     says_cls = bool(re.search(r"классификац|classification|класс[аы]?\b", lower))
     says_reg = bool(re.search(r"регресс|regression", lower))
-    if y.dtype == object or y.dtype == bool or str(y.dtype) == "category":
+    metric_lines = "\n".join(line for line in text.splitlines()
+                             if re.search(r"основная\s+метрика|primary\s+metric", line, re.I))
+    declared_metric = _metric_from_text(metric_lines, None, 0)
+    if declared_metric:
+        task_type = METRICS[declared_metric].task_type
+    elif y.dtype == object or y.dtype == bool or str(y.dtype) == "category":
         task_type = "classification"
     elif says_reg and not says_cls:
         task_type = "regression"
@@ -280,12 +309,15 @@ def discover(task_path: Path) -> tuple[Task, pd.DataFrame, pd.DataFrame]:
         classes = [c for c in classes if c != positive] + [positive]  # положительный — classes[1]
     metric = normalize_metric(_metric_from_text(text, task_type, len(classes)))
 
+    if metric == "average_precision" and len(classes) != 2:
+        raise ValueError("Average Precision требует бинарную задачу")
+
     output_mode = "label"
     if task_type == "classification":
         other = [c for c in sample_cols if c != id_col]
         if len(classes) > 2 and len(other) == len(classes) and {str(c) for c in other} == {str(c) for c in classes}:
             output_mode = "proba_multi"  # по колонке вероятности на каждый класс
-        elif len(classes) == 2 and (metric in {"roc_auc", "log_loss"} or _sample_is_probability(sample_path, target)):
+        elif len(classes) == 2 and (metric in {"average_precision", "roc_auc", "log_loss"} or _sample_is_probability(sample, target)):
             output_mode = "proba"
 
     cleaning = _clean_columns(train, test, skip={id_col, target}, dictionary=dictionary)
@@ -301,8 +333,10 @@ def discover(task_path: Path) -> tuple[Task, pd.DataFrame, pd.DataFrame]:
     task = Task(task_dir=task_dir, description=text, train_path=train_path, test_path=test_path,
                 sample_path=sample_path, dictionary_path=dictionary_path, id_col=id_col, target=target,
                 task_type=task_type, metric=metric, output_mode=output_mode, classes=classes,
-                cat_cols=cat_cols, feature_cols=feature_cols, dictionary=dictionary)
+                cat_cols=cat_cols, feature_cols=feature_cols, dictionary=dictionary, sample=sample)
     task.cleaning = cleaning
+    task.db_schema = schema
+    task.db_joins = joins
     return task, train, test
 
 

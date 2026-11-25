@@ -56,6 +56,8 @@ METRICS = {
                  lambda y, pr, c: float(skm.f1_score(np.asarray(y) == c[1], _labels(pr, c) == c[1], zero_division=0))),
     "accuracy": Metric("accuracy", "classification", True,
                        lambda y, pr, c: float(skm.accuracy_score(y, _labels(pr, c)))),
+    "average_precision": Metric("average_precision", "classification", True,
+                                lambda y, pr, c: float(skm.average_precision_score(np.asarray(y) == c[1], pr[:, 1]))),
     "roc_auc": Metric("roc_auc", "classification", True, _auc),
     "log_loss": Metric("log_loss", "classification", False,
                        lambda y, pr, c: float(skm.log_loss(y, np.clip(pr, 1e-15, 1), labels=c))),
@@ -64,7 +66,7 @@ METRICS = {
 
 def normalize_metric(name: str) -> str:
     name = str(name).strip().lower().replace("-", "_").replace(" ", "_")
-    aliases = {"f1_macro": "macro_f1", "auc": "roc_auc", "logloss": "log_loss", "acc": "accuracy"}
+    aliases = {"ap": "average_precision", "pr_auc": "average_precision", "average_precision_score": "average_precision", "f1_macro": "macro_f1", "auc": "roc_auc", "logloss": "log_loss", "acc": "accuracy"}
     name = aliases.get(name, name)
     if name not in METRICS:
         raise ValueError(f"Неизвестная метрика: {name}")

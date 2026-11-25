@@ -29,8 +29,8 @@ from agent_validation import adversarial_check, choose_split
 
 class Agent:
     def __init__(self, task_path, time_budget: float = 600, seed: int = 42, n_jobs: int | None = None,
-                 offline: bool = False, run_dir: str | None = None, experiments_per_round: int = 2, n_folds: int = 2):
-        self.t0 = time.time()
+                 offline: bool = False, run_dir: str | None = None, experiments_per_round: int = 2, n_folds: int = 2, started_at: float | None = None):
+        self.t0 = time.monotonic() if started_at is None else started_at
         self.task_path = Path(task_path).resolve()
         self.time_budget = float(time_budget)
         self.seed = seed
@@ -59,7 +59,7 @@ class Agent:
     # ---------- служебное ----------
     @property
     def elapsed(self) -> float:
-        return time.time() - self.t0
+        return time.monotonic() - self.t0
 
     @property
     def remaining(self) -> float:
@@ -76,25 +76,45 @@ class Agent:
             f.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
 
     # ---------- подготовка ----------
-    def setup(self) -> None:
-        self.task, self.train, self.test = discover(self.task_path)
+    def _write_prior(self) -> bool:
         t = self.task
-        self.log(f"Задача: {t.task_type}, target={t.target}, метрика={t.metric} "
-                 f"({'max' if t.maximize else 'min'}), признаков={len(t.feature_cols)}, категориальных={len(t.cat_cols)}")
         self.y = self.train[t.target].reset_index(drop=True)
         try:  # запасной ответ до любых моделей: если все обучения упадут, файл всё равно будет
             if t.task_type == "regression":
-                prior = np.full(len(self.test), float(pd.to_numeric(self.y, errors="coerce").mean()))
+                numeric_target = pd.to_numeric(self.y, errors="coerce")
+                constant = numeric_target.median() if t.metric == "mae" else numeric_target.mean()
+                prior = np.full(len(self.test), float(constant))
             else:
                 share = self.y.astype(str).value_counts(normalize=True)
                 prior = np.tile([share.get(str(c), 0.0) for c in t.classes], (len(self.test), 1))
             self.write_submission(prior, note="prior (запасной, до моделей)")
+            return True
         except Exception as exc:
             self.log(f"Запасной submission не записан: {exc}")
+            return False
+
+    def setup(self) -> None:
+        saved = False
+
+        def checkpoint(task, train, test):
+            nonlocal saved
+            self.task, self.train, self.test = task, train, test
+            saved = self._write_prior()
+
+        self.task, self.train, self.test = discover(self.task_path, on_base=checkpoint)
+        t = self.task
+        if t.db_schema:
+            self.log(f"Источник PostgreSQL: обнаружено таблиц {len(t.db_schema)}")
+        self.log(f"Задача: {t.task_type}, target={t.target}, метрика={t.metric} "
+                 f"({'max' if t.maximize else 'min'}), признаков={len(t.feature_cols)}, категориальных={len(t.cat_cols)}")
+        if not saved:
+            self._write_prior()
         cleaning = getattr(t, "cleaning", {})
         if cleaning.get("dropped_empty") or cleaning.get("renamed"):
             self.log(f"Колонки: удалены пустые {cleaning['dropped_empty']}, переименованы {cleaning['renamed']}")
         self.profile = profile(t, self.train, self.test)
+        if t.db_joins:
+            self.profile["database_joins"] = t.db_joins
         self.split = choose_split(t, self.train, self.test, seed=self.seed, n_folds=self.n_folds)
         self.log(f"Валидация: {self.split['note']}")
         self.y = self.train[t.target].reset_index(drop=True)
@@ -239,6 +259,8 @@ class Agent:
         try:
             base = base_spec if base_spec is not None else (self.best["spec"] if self.best else None)
             spec = normalize_spec(raw_spec, self.task, base)
+            if source == "llm" and any(op["op"] == "custom" for op in spec.get("features", [])):
+                raise ValueError("LLM может предлагать только операции из каталога без исполнения Python")
             record["spec"] = spec
             key = json.dumps(spec, sort_keys=True)
             if key in self.seen_specs:
@@ -665,8 +687,17 @@ class Agent:
 
     def write_submission(self, pred, note: str) -> None:
         t = self.task
-        columns = list(pd.read_csv(t.sample_path, nrows=0).columns) if t.sample_path else [t.id_col, t.target]
+        sample = t.sample
+        columns = list(sample.columns) if sample is not None else [t.id_col, t.target]
         ids = self.test[t.id_col].to_numpy() if t.id_col else np.arange(len(self.test))
+        pred = np.asarray(pred, dtype=float)
+        if pred.ndim == 0 or len(pred) != len(ids) or not np.isfinite(pred).all():
+            raise ValueError("Некорректный размер или нечисловые предсказания")
+        if t.task_type == "classification":
+            if pred.shape != (len(ids), len(t.classes)):
+                raise ValueError("Неверная форма матрицы вероятностей")
+            if ((pred < 0) | (pred > 1)).any():
+                raise ValueError("Вероятности вне [0, 1]")
         if t.output_mode == "proba_multi":
             proba = np.asarray(pred, float)
             by_name = {str(c): j for j, c in enumerate(t.classes)}
@@ -689,6 +720,17 @@ class Agent:
             out = pd.DataFrame({columns[0]: ids, columns[1]: values})
         if len(out) != len(self.test) or out.isna().any().any():
             raise ValueError("некорректные предсказания для submission")
+        actual_ids = pd.Index(out.iloc[:, 0].astype(str))
+        if out.iloc[:, 0].isna().any() or not actual_ids.is_unique or (actual_ids == "").any():
+            raise ValueError("ID test должны быть непустыми и уникальными")
+        if sample is not None:
+            if not t.id_col or columns[0] != t.id_col:
+                raise ValueError("ID в sample_submission не совпадает с test")
+            sample_ids = pd.Index(sample[t.id_col].astype(str))
+            positions = actual_ids.get_indexer(sample_ids)
+            if not sample_ids.is_unique or len(sample_ids) != len(actual_ids) or (positions < 0).any():
+                raise ValueError("Наборы ID в sample_submission и test различаются")
+            out = out.iloc[positions]
         tmp = self.submission_path.with_suffix(".tmp")
         out.to_csv(tmp, index=False)
         os.replace(tmp, self.submission_path)
