@@ -63,7 +63,9 @@ def _metric_from_text(text: str, task_type: str, n_classes: int) -> str:
         ("r2", r"\br2\b|r²|r\^2"),
         ("macro_f1", r"macro[\s_-]*f1|f1[\s_-]*macro|average=[\"']macro"),
         ("weighted_f1", r"weighted[\s_-]*f1|f1[\s_-]*weighted"),
-        ("roc_auc", r"roc[\s_-]*auc|\bauc\b|gini"),
+        # До roc_auc: в «Average Precision (PR-AUC)» есть «AUC», и раньше выбиралась ROC-AUC.
+        ("average_precision", r"average[\s_-]*precision|pr[\s_-]*auc|precision[\s_-]*recall[\s_-]*auc|\bap\b"),
+        ("roc_auc", r"roc[\s_-]*auc|(?<!pr-)(?<!pr_)(?<!pr )(?<!pr)\bauc\b|gini"),
         ("log_loss", r"log[\s_-]*loss|logloss|cross[\s_-]*entropy"),
         ("accuracy", r"\baccuracy\b|точност"),
         ("f1", r"\bf1\b"),
@@ -264,6 +266,11 @@ def discover(task_path: Path) -> tuple[Task, pd.DataFrame, pd.DataFrame]:
     lower = text.lower()
     says_cls = bool(re.search(r"классификац|classification|класс[аы]?\b", lower))
     says_reg = bool(re.search(r"регресс|regression", lower))
+    if not says_cls and not says_reg:
+        # Нет слов «регрессия/классификация» — решает названная метрика: иначе целые минуты с <=30
+        # значениями (response_time_minutes) ушли бы в классификацию.
+        says_reg = bool(re.search(r"\bmae\b|\brmse\b|\bmse\b|rmsle|\bmape\b|mean[\s_]absolute|mean[\s_]squared|\br2\b", lower))
+        says_cls = bool(re.search(r"\bf1\b|accuracy|\bauc\b|log[\s_-]*loss|average[\s_-]*precision|precision", lower))
     if y.dtype == object or y.dtype == bool or str(y.dtype) == "category":
         task_type = "classification"
     elif says_reg and not says_cls:
@@ -285,7 +292,8 @@ def discover(task_path: Path) -> tuple[Task, pd.DataFrame, pd.DataFrame]:
         other = [c for c in sample_cols if c != id_col]
         if len(classes) > 2 and len(other) == len(classes) and {str(c) for c in other} == {str(c) for c in classes}:
             output_mode = "proba_multi"  # по колонке вероятности на каждый класс
-        elif len(classes) == 2 and (metric in {"roc_auc", "log_loss"} or _sample_is_probability(sample_path, target)):
+        elif len(classes) == 2 and (metric in {"roc_auc", "log_loss", "average_precision"}
+                                    or _sample_is_probability(sample_path, target)):
             output_mode = "proba"
 
     cleaning = _clean_columns(train, test, skip={id_col, target}, dictionary=dictionary)

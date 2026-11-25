@@ -29,7 +29,8 @@ from agent_validation import adversarial_check, choose_split
 
 class Agent:
     def __init__(self, task_path, time_budget: float = 600, seed: int = 42, n_jobs: int | None = None,
-                 offline: bool = False, run_dir: str | None = None, experiments_per_round: int = 2, n_folds: int = 2):
+                 offline: bool = False, run_dir: str | None = None, experiments_per_round: int = 2, n_folds: int = 2,
+                 submission_paths: list | None = None):
         self.t0 = time.time()
         self.task_path = Path(task_path).resolve()
         self.time_budget = float(time_budget)
@@ -54,7 +55,11 @@ class Agent:
         self._pending_drops: list[str] = []
         self.llm_seconds: list[float] = []
         self.fold_preds: dict[str, list] = {}  # exp_id -> предсказания на валидации каждого фолда (для ансамбля)
-        self.submission_path = self.task_path.parent / "submission.csv"
+        # Куда писать ответ: по умолчанию рядом с task.md; в режиме БД — туда, где его ждёт платформа
+        # (первый путь — основной, остальные — копии на случай другого соглашения о месте файла).
+        paths = [Path(p) for p in (submission_paths or [])] or [self.task_path.parent / "submission.csv"]
+        self.submission_path = paths[0]
+        self.extra_submission_paths = paths[1:]
 
     # ---------- служебное ----------
     @property
@@ -663,6 +668,24 @@ class Agent:
         order = done
         self.final_members = order
 
+    def _sample_order(self, out: pd.DataFrame, id_col: str) -> pd.DataFrame:
+        """Строки — в порядке sample_submission (условие финала), а не test: порядок может различаться."""
+        if not self.task.sample_path or not self.task.id_col:
+            return out
+        if not hasattr(self, "_sample_ids"):
+            try:
+                self._sample_ids = pd.read_csv(self.task.sample_path, usecols=[id_col], dtype=str)[id_col]
+            except Exception:
+                self._sample_ids = None
+        ids = self._sample_ids
+        if ids is None or len(ids) != len(out):
+            return out
+        key = out[id_col].astype(str)
+        if not key.is_unique or not ids.is_unique or set(key) != set(ids):
+            return out
+        pos = pd.Series(np.arange(len(out)), index=key.to_numpy())
+        return out.iloc[pos.loc[ids.to_numpy()].to_numpy()].reset_index(drop=True)
+
     def write_submission(self, pred, note: str) -> None:
         t = self.task
         columns = list(pd.read_csv(t.sample_path, nrows=0).columns) if t.sample_path else [t.id_col, t.target]
@@ -689,9 +712,17 @@ class Agent:
             out = pd.DataFrame({columns[0]: ids, columns[1]: values})
         if len(out) != len(self.test) or out.isna().any().any():
             raise ValueError("некорректные предсказания для submission")
+        out = self._sample_order(out, columns[0])
         tmp = self.submission_path.with_suffix(".tmp")
         out.to_csv(tmp, index=False)
         os.replace(tmp, self.submission_path)
+        for extra in self.extra_submission_paths:
+            try:
+                tmp_extra = extra.with_suffix(".tmp")
+                out.to_csv(tmp_extra, index=False)
+                os.replace(tmp_extra, extra)
+            except OSError as exc:
+                self.log(f"Копия submission в {extra} не записана: {exc}")
         self.log(f"submission.csv записан: {note}")
 
     def run(self) -> dict:

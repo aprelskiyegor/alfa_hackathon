@@ -107,6 +107,9 @@ class Model:
         self.offset = spec.get("offset", "none") if regression else "none"
         if self.transform == "gamma" and self.family != "lightgbm":
             raise ValueError("target_transform=gamma поддерживается только для family=lightgbm")
+        # Метрика MAE: по умолчанию учим медиану (L1), а не среднее (L2) — оптимум MAE это медиана.
+        # Явно заданный в params objective/loss (LLM, тюнинг) не перетирается.
+        self.l1 = regression and getattr(task, "metric", None) == "mae" and self.transform != "gamma"
         self._init = None
 
     # --- таргет ---
@@ -215,6 +218,9 @@ class Model:
             if self.transform == "gamma":
                 params["objective"] = "gamma"
                 params["metric"] = "l2"  # early stopping по квадратичной ошибке — как у метрики задачи
+            elif self.l1:
+                params.setdefault("objective", "l1")
+                params.setdefault("metric", "l1")
             est = lgb.LGBMRegressor(**params)
 
         def stop_on_time(env):
@@ -247,7 +253,7 @@ class Model:
             params.setdefault("loss_function", "MultiClass" if self.n_classes > 2 else "Logloss")
             est = CatBoostClassifier(**params)
         else:
-            params.setdefault("loss_function", "RMSE")
+            params.setdefault("loss_function", "MAE" if self.l1 else "RMSE")
             est = CatBoostRegressor(**params)
 
         class _Stop:
@@ -282,6 +288,9 @@ class Model:
             params["n_estimators"] = n_estimators
         if es is not None:
             params["early_stopping_rounds"] = self.patience
+        if self.l1:
+            params.setdefault("objective", "reg:absoluteerror")
+            params.setdefault("eval_metric", "mae")
         est = xgb.XGBClassifier(**params) if self.task.task_type == "classification" else xgb.XGBRegressor(**params)
         kw = {"sample_weight": w_tr, "verbose": False}
         if es is not None:
@@ -305,6 +314,8 @@ class Model:
         else:
             params.update(early_stopping=True, validation_fraction=0.1, n_iter_no_change=max(10, self.patience // 5))
         params["categorical_features"] = self._hgb_mask if any(self._hgb_mask) else None
+        if self.l1:
+            params.setdefault("loss", "absolute_error")
         est = (HistGradientBoostingClassifier if self.task.task_type == "classification" else HistGradientBoostingRegressor)(**params)
         est.fit(Xn.iloc[tr].to_numpy(float), y[tr], sample_weight=w_tr)
         self.model = est

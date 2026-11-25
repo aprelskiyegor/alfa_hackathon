@@ -42,6 +42,14 @@ def _auc(y, proba, classes):
     return float(skm.roc_auc_score(y, proba, labels=classes, multi_class="ovr", average="macro"))
 
 
+def _average_precision(y, proba, classes):
+    """PR-AUC (sklearn average_precision_score) по вероятности положительного класса classes[1]."""
+    if len(classes) == 2:
+        return float(skm.average_precision_score(np.asarray(y) == classes[1], proba[:, 1]))
+    onehot = (np.asarray(y)[:, None] == np.asarray(classes)[None, :]).astype(int)
+    return float(skm.average_precision_score(onehot, proba, average="macro"))
+
+
 METRICS = {
     "rmse": Metric("rmse", "regression", False, _rmse),
     "rmsle": Metric("rmsle", "regression", False, _rmsle),
@@ -57,6 +65,7 @@ METRICS = {
     "accuracy": Metric("accuracy", "classification", True,
                        lambda y, pr, c: float(skm.accuracy_score(y, _labels(pr, c)))),
     "roc_auc": Metric("roc_auc", "classification", True, _auc),
+    "average_precision": Metric("average_precision", "classification", True, _average_precision),
     "log_loss": Metric("log_loss", "classification", False,
                        lambda y, pr, c: float(skm.log_loss(y, np.clip(pr, 1e-15, 1), labels=c))),
 }
@@ -64,7 +73,9 @@ METRICS = {
 
 def normalize_metric(name: str) -> str:
     name = str(name).strip().lower().replace("-", "_").replace(" ", "_")
-    aliases = {"f1_macro": "macro_f1", "auc": "roc_auc", "logloss": "log_loss", "acc": "accuracy"}
+    aliases = {"f1_macro": "macro_f1", "auc": "roc_auc", "logloss": "log_loss", "acc": "accuracy",
+               "ap": "average_precision", "pr_auc": "average_precision", "prauc": "average_precision",
+               "average_precision_score": "average_precision", "mean_absolute_error": "mae"}
     name = aliases.get(name, name)
     if name not in METRICS:
         raise ValueError(f"Неизвестная метрика: {name}")
