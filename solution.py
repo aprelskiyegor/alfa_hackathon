@@ -1,8 +1,8 @@
 """Точка входа платформы: python solution.py path/to/task.md
 
 LLM настраивается как в baseline.py: OPENAI_API_KEY, OPENAI_MODEL, OPENAI_BASE_URL.
-Бюджет времени: --time-budget или AGENT_TIME_BUDGET (по умолчанию 10200 с — почти весь лимит платформы, для разработки задавайте меньше;
-лимит платформы — 10800 с).
+Бюджет времени: --time-budget или AGENT_TIME_BUDGET (по умолчанию 10200 с — почти весь лимит платформы
+10800 с: платформа запускает без флагов; для разработки задавайте меньше, например --time-budget 600).
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from agent.runner import Agent  # noqa: E402
+from agent_runner import Agent  # noqa: E402  — модули лежат рядом: платформа не копирует подпапки ZIP
 
 
 def main(argv=None) -> int:
@@ -26,7 +26,7 @@ def main(argv=None) -> int:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--n-jobs", type=int, default=None)
     parser.add_argument("--run-dir", default=None)
-    parser.add_argument("--folds", type=int, default=int(os.getenv("AGENT_FOLDS", 3)),
+    parser.add_argument("--folds", type=int, default=int(os.getenv("AGENT_FOLDS", 2)),
                         help="число валидационных фолдов (временных периодов или повторов holdout)")
     args = parser.parse_args(argv)
     budget = min(args.time_budget, 10800 - 120)

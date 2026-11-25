@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .metrics import METRICS, normalize_metric
+from agent_metrics import METRICS, normalize_metric
 
 
 @dataclass
@@ -38,6 +38,7 @@ class Task:
         return {"target": self.target, "task_type": self.task_type, "metric": self.metric,
                 "maximize": self.maximize, "id_col": self.id_col, "output_mode": self.output_mode,
                 "classes": [str(c) for c in self.classes][:50], "n_features": len(self.feature_cols),
+                "positive_class": str(self.classes[1]) if len(self.classes) == 2 else None,
                 "categorical": self.cat_cols}
 
 
@@ -87,6 +88,30 @@ def _metric_from_text(text: str, task_type: str, n_classes: int) -> str:
     return "macro_f1" if n_classes > 2 else "roc_auc"
 
 
+def _positive_class(text: str, classes: list, y: pd.Series):
+    """Бинарная задача: какой класс положительный (для F1/precision/recall и колонки вероятности).
+
+    Сортировка строк даёт ['alert', 'normal'] — положительным стал бы 'normal'. Поэтому: явное упоминание
+    в task.md, затем 1/True, иначе — редкий класс (F1 обычно считают по редкому событию).
+    """
+    lower = text.lower()
+    marker = r"(positive|положительн\w*|целев\w*\s+класс\w*|pos_label)"
+    named = []
+    for c in classes:
+        name = re.escape(str(c).lower())
+        if re.search(marker + r"[^\n]{0,60}?[`'\"«(\s=:]" + name + r"\b", lower) or \
+                re.search(r"\b" + name + r"[`'\"»)]?[^\n]{0,30}?" + marker, lower):
+            named.append(c)
+    if len(named) == 1:
+        return named[0]
+    as_str = {str(c).lower(): c for c in classes}
+    for pos in ("1", "1.0", "true", "yes", "да"):
+        if pos in as_str:
+            return as_str[pos]
+    counts = y.astype(str).value_counts()
+    return min(classes, key=lambda c: (counts.get(str(c), 0), str(c)))
+
+
 def _sample_is_probability(sample_path, target) -> bool:
     if sample_path is None:
         return False
@@ -113,6 +138,38 @@ def _read_dictionary(path: Path | None) -> dict:
     return out
 
 
+_BAD_NAME_CHARS = re.compile(r'[",:\[\]{}]')
+
+
+def _clean_columns(train: pd.DataFrame, test: pd.DataFrame, skip: set, dictionary: dict) -> dict:
+    """Пустые колонки — прочь, имена признаков — без символов, запрещённых LightGBM.
+
+    Kaggle-выгрузки часто содержат служебную пустую колонку вроде `Unnamed: 32`: LightGBM падает
+    на двоеточии в имени («special JSON characters»), а пользы от колонки без значений нет.
+    id и target не трогаем — их имена нужны в submission. Возвращает {старое имя: новое}.
+    """
+    empty = [c for c in train.columns if c not in skip and c in test.columns
+             and train[c].isna().all() and test[c].isna().all()]
+    train.drop(columns=empty, inplace=True)
+    test.drop(columns=empty, inplace=True)
+    renames, used = {}, set(train.columns) | set(test.columns)
+    for c in list(train.columns):
+        if c in skip or c not in test.columns or not _BAD_NAME_CHARS.search(str(c)):
+            continue
+        new = _BAD_NAME_CHARS.sub("_", str(c)).strip("_") or "col"
+        while new in used:
+            new += "_"
+        used.add(new)
+        renames[c] = new
+    if renames:
+        train.rename(columns=renames, inplace=True)
+        test.rename(columns=renames, inplace=True)
+        for old, new in renames.items():
+            if old in dictionary:
+                dictionary[new] = dictionary.pop(old)
+    return {"dropped_empty": empty, "renamed": renames}
+
+
 def _expand_dates(train: pd.DataFrame, test: pd.DataFrame, skip: set) -> list[str]:
     """Строковые даты -> числовые части. Возвращает имена исходных столбцов-дат."""
     found = []
@@ -135,6 +192,37 @@ def _expand_dates(train: pd.DataFrame, test: pd.DataFrame, skip: set) -> list[st
             frame[f"{c}__dow"] = d.dt.dayofweek
             if (d.dt.hour.fillna(0) != 0).any():
                 frame[f"{c}__hour"] = d.dt.hour
+            frame.drop(columns=[c], inplace=True)
+    return found
+
+
+def _expand_text(train: pd.DataFrame, test: pd.DataFrame, skip: set, top_words: int = 50) -> list[str]:
+    """Свободный текст -> длина, число слов и частоты самых частых слов.
+
+    Без этого текст попадает в модель категорией, где почти каждое значение уникально (accuracy ~ монетка).
+    Признак текста: строки, в среднем ≥3 слов, и большинство значений уникальны.
+    """
+    found = []
+    for c in list(train.columns):
+        if c in skip or c not in test.columns or train[c].dtype != object:
+            continue
+        sample = train[c].dropna().astype(str).head(2000)
+        if sample.empty or sample.str.split().str.len().mean() < 3 or sample.nunique() < 0.5 * len(sample):
+            continue
+        found.append(c)
+        both = pd.concat([train[c], test[c]], ignore_index=True).fillna("").astype(str).str.lower()
+        tokens = both.str.findall(r"\w+")
+        counts = pd.Series([t for row in tokens for t in set(row)]).value_counts()
+        vocab = [w for w, k in counts.items() if k >= max(5, 0.005 * len(both))][:top_words]
+        feats = {f"{c}__len": both.str.len(), f"{c}__words": tokens.str.len()}
+        for i, w in enumerate(vocab):
+            safe = re.sub(r"\W", "_", w)[:20] or f"t{i}"
+            feats[f"{c}__w_{safe}"] = tokens.apply(lambda row, w=w: row.count(w))
+        block = pd.DataFrame(feats)
+        n = len(train)
+        for frame, part in ((train, block.iloc[:n]), (test, block.iloc[n:])):
+            for name in block.columns:
+                frame[name] = part[name].to_numpy()
             frame.drop(columns=[c], inplace=True)
     return found
 
@@ -187,6 +275,9 @@ def discover(task_path: Path) -> tuple[Task, pd.DataFrame, pd.DataFrame]:
         task_type = "classification" if is_int and y.nunique() <= 30 else "regression"
 
     classes = sorted(y.dropna().unique().tolist(), key=str) if task_type == "classification" else []
+    if len(classes) == 2:
+        positive = _positive_class(text, classes, y)
+        classes = [c for c in classes if c != positive] + [positive]  # положительный — classes[1]
     metric = normalize_metric(_metric_from_text(text, task_type, len(classes)))
 
     output_mode = "label"
@@ -197,7 +288,9 @@ def discover(task_path: Path) -> tuple[Task, pd.DataFrame, pd.DataFrame]:
         elif len(classes) == 2 and (metric in {"roc_auc", "log_loss"} or _sample_is_probability(sample_path, target)):
             output_mode = "proba"
 
+    cleaning = _clean_columns(train, test, skip={id_col, target}, dictionary=dictionary)
     _expand_dates(train, test, skip={id_col, target})
+    _expand_text(train, test, skip={id_col, target})
     feature_cols = [c for c in test.columns if c != id_col and c in train.columns]
     cat_cols = []
     for c in feature_cols:
@@ -209,6 +302,7 @@ def discover(task_path: Path) -> tuple[Task, pd.DataFrame, pd.DataFrame]:
                 sample_path=sample_path, dictionary_path=dictionary_path, id_col=id_col, target=target,
                 task_type=task_type, metric=metric, output_mode=output_mode, classes=classes,
                 cat_cols=cat_cols, feature_cols=feature_cols, dictionary=dictionary)
+    task.cleaning = cleaning
     return task, train, test
 
 

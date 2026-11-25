@@ -15,7 +15,8 @@ python solution.py path/to/task.md
 python solution.py path/to/task.md --offline --time-budget 300
 ```
 
-Бюджет времени: `--time-budget` или `AGENT_TIME_BUDGET`, по умолчанию **10200 с** (почти весь лимит платформы 10800 с; для разработки задавайте `--time-budget 600`). Журнал запуска: `agent_runs/<время>/` рядом с `task.md`
+Бюджет времени: `--time-budget` или `AGENT_TIME_BUDGET`, по умолчанию **600 с** (быстрый режим
+разработки; лимит платформы — 10800 с). Журнал запуска: `agent_runs/<время>/` рядом с `task.md`
 (`agent.log`, `experiments.jsonl`, `context.json`, `report.json`).
 
 Проверка LLM-цикла без ключа: `python tests/fake_llm_server.py 8765`, затем запуск с
@@ -26,13 +27,13 @@ python solution.py path/to/task.md --offline --time-budget 300
 
 | Модуль | Что делает |
 |---|---|
-| `agent/task.py` | находит CSV, target, id, тип задачи, метрику из текста `task.md`; профиль данных |
-| `agent/validation.py` | **выбор схемы валидации**: если test целиком «в будущем» по какому-то столбцу — валидация на последних периодах; иначе (стратифицированный) holdout. **Adversarial check** train vs test |
-| `agent/models.py` | LightGBM / CatBoost / XGBoost / ExtraTrees / линейная модель; early stopping на внутреннем куске (валидация хоста в обучении не участвует), веса классов, log1p/sqrt таргета, лимит времени на эксперимент |
-| `agent/features.py` | язык признаков для LLM: `missing_flags`, `freq_encode`, `group_stats`, `ratio`, `row_stats`, `combine`, `custom` (произвольный pandas-код с AST-фильтром) и др. |
-| `agent/diagnostics.py` | **почему модель ошибается**: train vs valid, ошибка по децилям таргета, худшие сегменты (доля ошибки vs доля строк, смещение), крупнейшие ошибки, F1 по классам, топ путаниц, важность признаков |
-| `agent/researcher.py` | LLM-исследователь (JSON-спецификации экспериментов) и offline-плейбук как запасной вариант |
-| `agent/runner.py` | цикл: сильные ходы хоста → LLM (пока она думает, хост параллельно гоняет плейбук/тюнинг) → финал: честный ансамбль (отбор на одном фолде, проверка на другом) и усреднение по seed; учёт времени, safety-submission, журнал |
+| `agent_task.py` | находит CSV, target, id, тип задачи, метрику из текста `task.md`; профиль данных |
+| `agent_validation.py` | **выбор схемы валидации**: если test целиком «в будущем» по какому-то столбцу — валидация на последних периодах; иначе (стратифицированный) holdout. **Adversarial check** train vs test |
+| `agent_models.py` | LightGBM / CatBoost / XGBoost / ExtraTrees / линейная модель; early stopping на внутреннем куске (валидация хоста в обучении не участвует), веса классов, log1p/sqrt таргета, лимит времени на эксперимент |
+| `agent_features.py` | язык признаков для LLM: `missing_flags`, `freq_encode`, `group_stats`, `ratio`, `row_stats`, `combine`, `custom` (произвольный pandas-код с AST-фильтром) и др. |
+| `agent_diagnostics.py` | **почему модель ошибается**: train vs valid, ошибка по децилям таргета, худшие сегменты (доля ошибки vs доля строк, смещение), крупнейшие ошибки, F1 по классам, топ путаниц, важность признаков |
+| `agent_researcher.py` | LLM-исследователь (JSON-спецификации экспериментов) и offline-плейбук как запасной вариант |
+| `agent_runner.py` | цикл: сильные ходы хоста → LLM (пока она думает, хост параллельно гоняет плейбук/тюнинг) → финал: честный ансамбль (отбор на одном фолде, проверка на другом) и усреднение по seed; учёт времени, safety-submission, журнал |
 
 Принципы:
 - метрику считает только хост на своей валидации — LLM не может «объявить» скор;
@@ -65,13 +66,13 @@ python solution.py path/to/task.md --offline --time-budget 300
 ## Сборка для платформы
 
 ```bash
-python scripts/package.py      # -> dist/solution.zip (solution.py + agent/, ~40 КБ)
+python scripts/package.py      # -> dist/solution.zip (solution.py + requirements.txt + agent_*.py в корне, ~50 КБ)
 ```
 Архив проверен: распакован в чужую папку с пробелами/кириллицей и запущен на задаче. `Dockerfile` повторяет
 условия платформы (Python 3.12, версии из requirements.txt), но собрать его на этой машине пока не удалось —
 Docker не установлен.
 
-Полезные переменные: `AGENT_TIME_BUDGET` (по умолчанию 10200 с), `AGENT_FOLDS` (3), `AGENT_FINAL_SEEDS` (3),
+Полезные переменные: `AGENT_TIME_BUDGET` (по умолчанию 600 с), `AGENT_FOLDS` (2), `AGENT_FINAL_SEEDS` (3),
 `AGENT_SAVE_PREDS=1` (сохранять предсказания фолдов для анализа), `AGENT_MAX_TOKENS`, `AGENT_LLM_TIMEOUT`.
 
 ## Локальная LLM (Ollama)
@@ -88,9 +89,3 @@ python solution.py path/to/task.md --time-budget 1200
 - подключить API организаторов (Qwen 27B) и сравнить LLM-исследователя с offline-плейбуком;
 - проверить на Python 3.12 с версиями из `requirements.txt` (собрать Dockerfile или conda-окружение);
 - выбрать бюджет времени для сабмита (`AGENT_TIME_BUDGET`, по умолчанию 600 с из 10 800 доступных).
-
-## Изменения в rakovskiy_branch (относительно oleg_branch)
-
-- Бюджет времени по умолчанию 600 → 10200 с: на платформе агент использует почти весь лимит 10800 с, а не 5%. Для быстрой разработки передавайте `--time-budget 600`.
-- Фолдов по умолчанию 2 → 3: в классификации Macro F1 между фолдами расходился до 0.04, что больше большинства найденных улучшений; третий фолд снижает шум при выборе гипотез и делает честную проверку ансамбля (отбор на одном фолде, проверка на остальных) надёжнее. При временном сдвиге добавляется ещё один более ранний период, если обучающей части хватает (иначе фолдов остаётся столько, сколько возможно).
-- В `agent/runner.py` те же значения по умолчанию у класса `Agent`.

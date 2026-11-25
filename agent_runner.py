@@ -17,19 +17,19 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .diagnostics import diagnose
-from .features import apply_ops, apply_target_ops, find_entity_keys, split_target_ops
-from .llm import LLM, LLMError
-from .metrics import better, score
-from .models import Model
-from .researcher import LLMResearcher, OfflineResearcher, normalize_spec
-from .task import discover, profile
-from .validation import adversarial_check, choose_split
+from agent_diagnostics import diagnose
+from agent_features import apply_ops, apply_target_ops, find_entity_keys, split_target_ops
+from agent_llm import LLM, LLMError
+from agent_metrics import better, score
+from agent_models import Model
+from agent_researcher import LLMResearcher, OfflineResearcher, normalize_spec
+from agent_task import discover, profile
+from agent_validation import adversarial_check, choose_split
 
 
 class Agent:
-    def __init__(self, task_path, time_budget: float = 10200, seed: int = 42, n_jobs: int | None = None,
-                 offline: bool = False, run_dir: str | None = None, experiments_per_round: int = 2, n_folds: int = 3):
+    def __init__(self, task_path, time_budget: float = 600, seed: int = 42, n_jobs: int | None = None,
+                 offline: bool = False, run_dir: str | None = None, experiments_per_round: int = 2, n_folds: int = 2):
         self.t0 = time.time()
         self.task_path = Path(task_path).resolve()
         self.time_budget = float(time_budget)
@@ -48,6 +48,10 @@ class Agent:
         self.errors: list[str] = []
         self.best: dict | None = None
         self.seen_specs: set[str] = set()
+        self.seen_inputs: dict[str, str] = {}  # отпечаток фактических входов -> exp_id
+        self._columns_by_spec: dict[str, list[str]] = {}
+        self._dropped_constant: list[str] = []
+        self._pending_drops: list[str] = []
         self.llm_seconds: list[float] = []
         self.fold_preds: dict[str, list] = {}  # exp_id -> предсказания на валидации каждого фолда (для ансамбля)
         self.submission_path = self.task_path.parent / "submission.csv"
@@ -77,6 +81,19 @@ class Agent:
         t = self.task
         self.log(f"Задача: {t.task_type}, target={t.target}, метрика={t.metric} "
                  f"({'max' if t.maximize else 'min'}), признаков={len(t.feature_cols)}, категориальных={len(t.cat_cols)}")
+        self.y = self.train[t.target].reset_index(drop=True)
+        try:  # запасной ответ до любых моделей: если все обучения упадут, файл всё равно будет
+            if t.task_type == "regression":
+                prior = np.full(len(self.test), float(pd.to_numeric(self.y, errors="coerce").mean()))
+            else:
+                share = self.y.astype(str).value_counts(normalize=True)
+                prior = np.tile([share.get(str(c), 0.0) for c in t.classes], (len(self.test), 1))
+            self.write_submission(prior, note="prior (запасной, до моделей)")
+        except Exception as exc:
+            self.log(f"Запасной submission не записан: {exc}")
+        cleaning = getattr(t, "cleaning", {})
+        if cleaning.get("dropped_empty") or cleaning.get("renamed"):
+            self.log(f"Колонки: удалены пустые {cleaning['dropped_empty']}, переименованы {cleaning['renamed']}")
         self.profile = profile(t, self.train, self.test)
         self.split = choose_split(t, self.train, self.test, seed=self.seed, n_folds=self.n_folds)
         self.log(f"Валидация: {self.split['note']}")
@@ -105,7 +122,9 @@ class Agent:
             self.entity_keys, self.te_candidates = [], []
             self.log(f"Поиск ключа сущности не удался: {exc}")
         self.profile["entity_keys"] = self.entity_keys
-        llm = LLM()
+        # Лимит токенов — от бюджета времени: фиксированные 400 тыс. кончились на 94-й минуте 3-часового запуска.
+        tokens = int(os.getenv("AGENT_MAX_TOKENS") or max(400_000, 250_000 * self.time_budget / 3600))
+        llm = LLM(max_total_tokens=tokens)
         if not self.offline and llm.available:
             self.researcher = LLMResearcher(llm, self.log, self.run_dir)
             self.llm = llm
@@ -127,8 +146,64 @@ class Agent:
         plain = [op for op in plain if op.get("op") != "drop"]
         feats, cats = apply_ops(self.all_X, self.task.cat_cols, plain)
         self._pending_drops = sorted({c for op in drops for c in op.get("cols", [])})
-        cats = [c for c in cats if c not in self._pending_drops]
+        # Константы (например missing_flags по столбцу без пропусков) модели ничего не дают, но делают опыт
+        # «новым» на бумаге — убираем, чтобы отпечаток входов совпал с уже проверенным.
+        keys = {c for op in target_ops for c in op.get("cols", [])}
+        self._dropped_constant = [c for c in feats.columns if c not in keys and feats[c].nunique(dropna=False) <= 1]
+        if self._dropped_constant:
+            feats = feats.drop(columns=self._dropped_constant)
+        cats = [c for c in cats if c not in self._pending_drops and c in feats.columns]
         return feats, cats, target_ops
+
+    def _fingerprint(self, spec: dict, feats: pd.DataFrame, cats: list[str], target_ops: list[dict]) -> str:
+        """Отпечаток фактических входов: содержимое столбцов (без имён) + модель/таргет/target-операции.
+        Ловит повторы с разным текстом spec: другой порядок операций, явные дефолты, no-op признаки."""
+        import hashlib
+
+        digests = sorted(
+            hashlib.md5(pd.util.hash_pandas_object(feats[c], index=False).to_numpy().tobytes()
+                        + (b"C" if c in cats else b"N")).hexdigest()
+            for c in feats.columns if c not in self._pending_drops)
+        model = {k: v for k, v in spec.items() if k != "features"}
+        payload = json.dumps({"m": model, "t": sorted(json.dumps(o, sort_keys=True) for o in target_ops), "x": digests},
+                             sort_keys=True, default=str)
+        return hashlib.md5(payload.encode()).hexdigest()
+
+    def _applied(self, spec: dict, base: dict | None, feats: pd.DataFrame) -> dict:
+        """Что эксперимент РЕАЛЬНО меняет относительно базы — уходит в историю для LLM (гипотеза ≠ код)."""
+        base = base or {}
+        out = {}
+        for k in ("family", "target_transform", "offset", "class_weight", "early_stopping_rounds"):
+            if spec.get(k) != base.get(k) and (spec.get(k), base.get(k)) not in {("none", None), (None, "none")}:
+                out[k] = f"{base.get(k)} -> {spec.get(k)}"
+        p0 = base.get("params", {}) if base.get("family") == spec["family"] else {}
+        params = {k: v for k, v in spec["params"].items() if p0.get(k) != v}
+        params.update({k: "default" for k in p0 if k not in spec["params"]})
+        if params:
+            out["params"] = params
+        f0 = {json.dumps(o, sort_keys=True) for o in base.get("features", [])}
+        f1 = {json.dumps(o, sort_keys=True) for o in spec.get("features", [])}
+        if f1 - f0:
+            out["added_ops"] = [json.loads(s)["op"] + str(json.loads(s).get("cols", ""))[:60] for s in sorted(f1 - f0)]
+        if f0 - f1:
+            out["removed_ops"] = [json.loads(s)["op"] + str(json.loads(s).get("cols", ""))[:60] for s in sorted(f0 - f1)]
+        base_cols = self._columns_by_spec.get(json.dumps(base, sort_keys=True)) if base else None
+        final = [c for c in feats.columns if c not in self._pending_drops]  # drop выполняется последним
+        if base_cols is not None:
+            new = [c for c in final if c not in base_cols]
+            gone = [c for c in base_cols if c not in final]
+            out["columns"] = f"+{len(new)} {new[:6]} / -{len(gone)} {gone[:6]}"
+        if self._dropped_constant:
+            out["dropped_constant_columns"] = self._dropped_constant[:8]
+        import re
+
+        assigned = {c for op in spec.get("features", []) if op.get("op") == "custom"
+                    for c in re.findall(r"df\[['\"]([^'\"]+)['\"]\]\s*=(?!=)", op.get("code", ""))}
+        recreated = [c for c in self._pending_drops if c in assigned]
+        if recreated:
+            out["warning"] = (f"drop выполняется ПОСЛЕ остальных операций: столбцы {recreated[:6]} удалены, даже если "
+                              "custom/другая операция создала их заново — переименуйте новые столбцы")
+        return out or {"nothing": "фактически ничего не меняется"}
 
     def _with_target_ops(self, feats, target_ops, train_rows):
         """train_rows — строки train, чьи таргеты можно использовать (fit-часть фолда / весь train в финале)."""
@@ -156,18 +231,27 @@ class Agent:
         # на коротком бюджете не отдаём финалу больше трети времени: лишние seed просто не успеют
         return min(single * seeds * members, max(single, self.time_budget / 3)) + 15
 
-    def run_experiment(self, hypothesis: str, raw_spec: dict, source: str) -> dict:
+    def run_experiment(self, hypothesis: str, raw_spec: dict, source: str, base_spec: dict | None = None) -> dict:
+        """base_spec — от чего считать extends_best (по умолчанию текущая лучшая модель)."""
         exp_id = f"exp_{len(self.history) + 1:03d}"
         record = {"id": exp_id, "source": source, "hypothesis": hypothesis, "status": "error"}
         started = time.time()
         try:
-            spec = normalize_spec(raw_spec, self.task, self.best["spec"] if self.best else None)
+            base = base_spec if base_spec is not None else (self.best["spec"] if self.best else None)
+            spec = normalize_spec(raw_spec, self.task, base)
             record["spec"] = spec
             key = json.dumps(spec, sort_keys=True)
             if key in self.seen_specs:
                 raise ValueError("такая спецификация уже проверялась")
             self.seen_specs.add(key)
             feats, cats, target_ops = self._plain_features(spec)
+            record["applied"] = self._applied(spec, base, feats)
+            fingerprint = self._fingerprint(spec, feats, cats, target_ops)
+            if fingerprint in self.seen_inputs:
+                raise ValueError(f"такая спецификация уже проверялась по сути: фактические входы и параметры "
+                                 f"совпадают с {self.seen_inputs[fingerprint]}")
+            self.seen_inputs[fingerprint] = exp_id
+            self._columns_by_spec[key] = [c for c in feats.columns if c not in self._pending_drops]
             folds = self.split["folds"]
             limit = max(30.0, min(self.remaining - self._refit_estimate() - 10, max(90.0, 0.35 * self.time_budget)))
             fold_scores, iterations, first, preds = [], [], None, []
@@ -188,11 +272,15 @@ class Agent:
             value = float(np.mean(fold_scores))
             previous = self.best["score"] if self.best else None
             improved = better(value, previous, self.task.maximize)
+            noise = improved and previous is not None and not self._beats_noise(fold_scores, self.best["fold_scores"])
+            if noise:
+                improved = False
             best_iteration = int(np.mean(iterations)) if iterations else None
             record.update(score=round(value, 6), fold_scores=[round(v, 6) for v in fold_scores],
                           best_iteration=best_iteration,
                           delta_vs_best=None if previous is None else round(value - previous, 6),
-                          verdict="улучшение — новая лучшая модель" if improved else "не лучше текущей лучшей")
+                          verdict="улучшение — новая лучшая модель" if improved else
+                          ("лучше в среднем, но в пределах шума фолдов — не принято" if noise else "не лучше текущей лучшей"))
             record["seconds"] = round(time.time() - started, 1)
             if improved:
                 model, X, X_test, fit_idx, valid_idx, pred = first
@@ -223,7 +311,7 @@ class Agent:
     # ---------- исследование ----------
     def _state(self, max_experiments: int) -> dict:
         history = [{k: h.get(k) for k in ("id", "source", "hypothesis", "spec", "status", "score", "fold_scores", "delta_vs_best",
-                                          "verdict", "seconds", "best_iteration", "error")} for h in self.history]
+                                          "verdict", "seconds", "best_iteration", "error", "applied")} for h in self.history]
         best = None
         if self.best:
             best = {k: self.best[k] for k in ("id", "score", "fold_scores", "spec", "best_iteration", "diagnostics")}
@@ -238,6 +326,43 @@ class Agent:
                 "budget": {"remaining_seconds": round(self.remaining), "typical_experiment_seconds": round(self._avg_experiment_seconds()),
                            "max_experiments": max_experiments}}
 
+    def _strong_phase(self, first: dict) -> None:
+        """Фаза 1: сильные ходы (ключ сущности, лаг, log-таргет, веса классов, смена семейства).
+
+        Проверяются цепочкой на быстрой модели (LightGBM), независимо от того, с какого семейства начат запуск:
+        жадный цикл со старта CatBoost застревал — поверх CatBoost+TE лаг и log-таргет не принимались,
+        хотя на LightGBM они давали −2.5 и −1.1 RMSE. Найденный набор признаков переносится на лучшее семейство.
+        """
+        fast = "lightgbm"
+        chain = first if first.get("status") == "ok" and first["spec"]["family"] == fast else \
+            self.run_experiment(f"быстрая модель для отбора признаков: {fast}", {"family": fast}, "host")
+        if chain.get("status") != "ok":
+            chain = first
+        if chain.get("status") != "ok":
+            return
+        chain_spec, chain_score = chain["spec"], chain["score"]
+        while self._can_start_experiment():
+            state = self._state(1)
+            state["best"] = {**(state["best"] or {}), "spec": chain_spec}
+            proposal = self.fallback.propose(state, strong_only=True)
+            if not proposal["experiments"]:
+                break
+            exp = proposal["experiments"][0]
+            record = self.run_experiment(exp["hypothesis"], exp["spec"], "host-strong", base_spec=chain_spec)
+            if record.get("status") == "ok" and better(record["score"], chain_score, self.task.maximize):
+                chain_spec, chain_score = record["spec"], record["score"]
+        # Перенос: признаки цепочки — на семейство лучшей модели, если оно другое (и наоборот).
+        if self.best and self._can_start_experiment():
+            best_spec = self.best["spec"]
+            for target in {best_spec["family"], first.get("spec", {}).get("family")} - {chain_spec["family"], None}:
+                spec = {**chain_spec, "family": target, "params": best_spec["params"] if target == best_spec["family"] else {}}
+                try:
+                    if json.dumps(normalize_spec(spec, self.task, None), sort_keys=True) in self.seen_specs:
+                        continue
+                except ValueError:
+                    continue
+                self.run_experiment(f"перенос признаков быстрой цепочки на {target}", spec, "host-strong")
+
     def baseline_family(self) -> str:
         """Бейзлайн — LightGBM + early stopping: быстрый «движок» для отбора признаков.
 
@@ -247,6 +372,18 @@ class Agent:
         признаков. В мультиклассе CatBoost хуже и медленнее в 34 раза (0.560 vs 0.601, 888 с vs 26 с).
         """
         return os.getenv("AGENT_BASELINE", "lightgbm")
+
+    def _beats_noise(self, new: list[float], old: list[float]) -> bool:
+        """При ≥5 фолдах улучшение принимается, только если оно больше шума: парный t по фолдам > 1.
+
+        Иначе на маленьких данных из сотен опытов «побеждает» тот, кому повезло с фолдами (проклятие победителя).
+        С 2 фолдами оценить шум нельзя — достаточно лучшего среднего.
+        """
+        if len(new) < 5 or len(new) != len(old):
+            return True
+        d = (np.asarray(new) - np.asarray(old)) * (1 if self.task.maximize else -1)
+        sd = d.std(ddof=1)
+        return d.mean() > 0 and (sd == 0 or d.mean() / (sd / np.sqrt(len(d))) > 1.0)
 
     def _playbook_move(self, reason: str) -> bool:
         proposal = self.fallback.propose(self._state(1))
@@ -311,15 +448,13 @@ class Agent:
 
     def research(self) -> None:
         family = self.baseline_family()
-        self.run_experiment(f"бейзлайн: {family} с дефолтами и early stopping", {"family": family}, "host")
-        # Фаза 1: сильные ходы (ключ сущности, лаг, log-таргет, веса классов) — секунды, большой эффект.
-        # LLM дальше исследует поверх уже сильной модели, а не тратит раунды на очевидное.
-        while self._can_start_experiment():
-            proposal = self.fallback.propose(self._state(1), strong_only=True)
-            if not proposal["experiments"]:
+        first = self.run_experiment(f"бейзлайн: {family} с дефолтами и early stopping", {"family": family}, "host")
+        for other in ("catboost", "extratrees", "linear", "xgboost"):
+            if first.get("status") == "ok" or not self._can_start_experiment():
                 break
-            exp = proposal["experiments"][0]
-            self.run_experiment(exp["hypothesis"], exp["spec"], "host-strong")
+            if other != family:  # бейзлайн упал на этих данных — другое семейство может справиться
+                first = self.run_experiment(f"бейзлайн {family} упал: пробуем {other}", {"family": other}, "host")
+        self._strong_phase(first)
         llm_failures = 0
         rounds = 0
         while self._can_start_experiment():
@@ -365,6 +500,7 @@ class Agent:
                 if "уже проверялась" in record.get("error", "") and researcher is not self.fallback:
                     self._playbook_move("повтор от LLM заменён ходом плейбука")
 
+    # ---------- финал ----------
     # ---------- финал ----------
     def _blend_scores(self, members: list[str], folds=None) -> list[float]:
         out = []
@@ -424,6 +560,47 @@ class Agent:
                  f"выигрыш на невиденных фолдах {[round(g, 5) for g in gains]}")
         return chosen
 
+    @staticmethod
+    def _best_f1_threshold(truth_pos: np.ndarray, p: np.ndarray) -> tuple[float, float]:
+        """Точный максимум бинарной F1 по всем порогам: (порог, F1)."""
+        order = np.argsort(-p, kind="stable")
+        tp = np.cumsum(truth_pos[order])
+        ends = np.r_[np.flatnonzero(np.diff(p[order]) != 0), len(order) - 1]
+        f1 = 2 * tp[ends] / np.maximum(1, truth_pos.sum() + ends + 1)
+        k = int(np.argmax(f1))
+        nxt = p[order[ends[k] + 1]] if ends[k] + 1 < len(order) else 0.0
+        return float((p[order[ends[k]]] + nxt) / 2), float(f1[k])
+
+    def _binary_threshold(self, members: list[str]) -> float | None:
+        """Бинарная F1: порог вместо argmax (0.5), если он честно обобщается — выбор на одном фолде, проверка на других."""
+        t = self.task
+        if t.metric != "f1" or len(t.classes) != 2 or t.output_mode != "label" or len(self.split["folds"]) < 2:
+            return None
+        pos = str(t.classes[1])
+        folds = []
+        for i, (_, valid_idx) in enumerate(self.split["folds"]):
+            p = np.mean([self.fold_preds[m][i] for m in members], axis=0)[:, 1].astype(float)
+            folds.append((self.y.iloc[valid_idx].astype(str).to_numpy() == pos, p))
+
+        def f1_at(truth, p, thr):
+            pred = p >= thr
+            denom = truth.sum() + pred.sum()
+            return 2 * (truth & pred).sum() / denom if denom else 0.0
+
+        gains, chosen = [], []
+        for a, (truth_a, p_a) in enumerate(folds):
+            thr, _ = self._best_f1_threshold(truth_a, p_a)
+            chosen.append(thr)
+            for b, (truth_b, p_b) in enumerate(folds):
+                if b != a:
+                    gains.append(f1_at(truth_b, p_b, thr) - f1_at(truth_b, p_b, 0.5))
+        thr = float(np.median(chosen))
+        if np.mean(gains) <= 0:
+            self.log(f"Порог F1 не обобщается (выигрыш на невиденных фолдах {np.round(gains, 4).tolist()}) — оставляем 0.5")
+            return None
+        self.log(f"Порог F1 для класса {pos}: {thr:.4f} вместо 0.5; выигрыш на невиденных фолдах {np.round(gains, 4).tolist()}")
+        return thr
+
     def _refit(self, record: dict, seconds: float, seed: int):
         spec = record["spec"]
         feats, cats, target_ops = self._plain_features(spec)
@@ -440,7 +617,9 @@ class Agent:
         """Дообучение на всём train. Каждый член ансамбля — на нескольких seed (среднее): разброс одной модели
         от seed заметный, усреднение 3 seed дало −0.5 RMSE и +0.015 Macro F1 на обоих фолдах."""
         if not self.best:
-            raise RuntimeError("ни один эксперимент не завершился успешно")
+            self.log("Ни один эксперимент не завершился успешно — остаётся запасной prior-submission")
+            self.final_members = []
+            return
         by_id = {h["id"]: h for h in self.history}
         try:
             members = self.select_ensemble()
@@ -449,6 +628,11 @@ class Agent:
             members = [self.best["id"]]
         counts = pd.Series(members).value_counts()
         order = list(counts.index)  # самые весомые — первыми
+        try:
+            self.threshold = self._binary_threshold(list(members))
+        except Exception as exc:
+            self.log(f"Подбор порога не удался ({exc}); оставляем argmax")
+            self.threshold = None
         n_seeds = max(1, int(os.getenv("AGENT_FINAL_SEEDS", 3)))
         self.log(f"Финал: {order} {self.task.metric}={self.best['score']:.6f} (лучшая одиночная); "
                  f"дообучаем на всём train, до {n_seeds} seed на модель")
@@ -489,10 +673,17 @@ class Agent:
             out = pd.DataFrame({columns[0]: ids, **{c: proba[:, by_name[str(c)]] for c in columns[1:]}})
         else:
             if t.task_type == "regression":
-                y = self.y.astype(float)
-                values = np.clip(np.asarray(pred, float), y.min(), y.max())
+                # Жёсткий клип к [min, max] train портил экстраполяцию линейной модели: одна точка test за
+                # диапазоном train дала RMSE 25.9 вместо 21.1. Деревья за диапазон и так не выходят — клип
+                # оставлен только как защита от взрыва прогноза (±50% диапазона; 0 — для неотрицательного таргета).
+                y = pd.to_numeric(self.y, errors="coerce").astype(float)
+                span = float(y.max() - y.min()) or 1.0
+                lo = 0.0 if y.min() >= 0 else y.min() - 0.5 * span
+                values = np.clip(np.asarray(pred, float), lo, y.max() + 0.5 * span)
             elif t.output_mode == "proba":
                 values = np.asarray(pred)[:, 1]
+            elif getattr(self, "threshold", None) is not None:
+                values = np.asarray(t.classes, dtype=object)[(np.asarray(pred)[:, 1] >= self.threshold).astype(int)]
             else:
                 values = np.asarray(t.classes, dtype=object)[np.argmax(pred, axis=1)]
             out = pd.DataFrame({columns[0]: ids, columns[1]: values})
@@ -515,7 +706,8 @@ class Agent:
                   "ensemble_scores": getattr(self, "ensemble_scores", None),
                   "best": {k: v for k, v in (self.best or {}).items() if k != "diagnostics"},
                   "experiments": len(self.history), "elapsed_seconds": round(self.elapsed, 1),
-                  "llm": {"model": self.llm.model, "calls": self.llm.calls, "tokens": self.llm.used_tokens} if self.llm else None,
+                  "llm": {"model": self.llm.model, "calls": self.llm.calls, "tokens": self.llm.used_tokens,
+                          "cost_rub": round(self.llm.cost, 2)} if self.llm else None,
                   "submission": str(self.submission_path), "run_dir": str(self.run_dir)}
         (self.run_dir / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
         self.log(f"Готово за {self.elapsed:.0f}s: лучший {report['best'].get('id')} = {report['best'].get('score')}")
