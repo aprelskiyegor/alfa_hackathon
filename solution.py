@@ -127,6 +127,8 @@ def main(argv=None) -> int:
                            search_dirs=[d for d in {HERE, Path.cwd(), task_path.parent if task_path else None} if d],
                            fallback_paths=outputs)
         agent_task = prepared.task_md
+        if prepared.report.get("event_time"):  # валидация по времени события, а не по «месяцу» или дате справочника
+            os.environ.setdefault("AGENT_TIME_COLUMN", f"{prepared.report['event_time']}__ts_days")
 
     budget = max(60.0, total - (time.time() - PROCESS_START))
     agent = Agent(agent_task, time_budget=budget, seed=args.seed, n_jobs=args.n_jobs,

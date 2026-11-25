@@ -38,6 +38,9 @@ _NUMERIC_TYPES = ("smallint", "integer", "bigint", "numeric", "real", "double pr
 _TIME_NAME = re.compile(r"(time|date|ts$|^ts|hour|datetime|moment|created|registered|_at$|^dt$|period)", re.I)
 
 
+_WILDCARDS = {"all", "any", "both", "everyone", "everybody", "*", "все", "любой", "любые", "unisex"}
+
+
 def _log(message: str, log=None) -> None:
     (log or (lambda m: print(m, flush=True)))(f"[db] {message}")
 
@@ -468,6 +471,7 @@ class FeatureBuilder:
         self.report: list[dict] = []
         self.descriptions: dict[str, str] = {}
         self.event_time = _event_time(full, protected)
+        self.source = {c: "__base__" for c in full.columns}  # колонка -> таблица, из которой она пришла
 
     # --- выбор ключей ---
     def _candidates(self, dim: pd.DataFrame, dim_name: str, d_time: str | None):
@@ -489,6 +493,11 @@ class FeatureBuilder:
                 continue
             right = set(_norm_key(dim[col]).dropna().unique())
             overlap = float(left.isin(right).mean())
+            # Вещественная колонка (grid_capacity_mwh) — значение, а не ключ, даже если значения совпадают.
+            s_dim = pd.to_numeric(dim[col], errors="coerce") if pd.api.types.is_numeric_dtype(dim[col]) else None
+            is_float = s_dim is not None and s_dim.notna().any() and not np.allclose(s_dim.dropna(), np.round(s_dim.dropna()))
+            if is_float and not _looks_like_key(base_col):
+                continue
             if overlap >= 0.3 and (_looks_like_key(base_col) or dim[col].is_unique or overlap >= 0.9):
                 cands.append({"dim_col": col, "base_col": base_col, "overlap": round(overlap, 3)})
         return sorted(cands, key=lambda d: -d["overlap"]), alias
@@ -566,12 +575,14 @@ class FeatureBuilder:
             self.full[new] = merged[col].to_numpy()
             existing.add(new)
             added.append(new)
+            self.source[new] = name
             self.descriptions[new] = f"из таблицы {name} по ключу {base_keys}" + (" (агрегат)" if mode == "aggregate" else "")
             if self.event_time and _is_dt(self.full[new]):  # дата из справочника -> сколько дней до события
                 delta = f"{new}__days_to_event"
                 self.full[delta] = (self.full[self.event_time] - self.full[new]).dt.total_seconds() / 86400
                 added.append(delta)
                 self.descriptions[delta] = f"дней от {new} до события"
+        self.full = self.full.copy()  # без фрагментации: сотни вставок колонок иначе тормозят pandas
         hit = float(merged[value_cols[0]].notna().mean()) if value_cols else 0.0
         self.report.append({"table": name, "mode": mode, "keys": base_keys, "added": len(added),
                             "matched_rows": round(hit, 3)})
@@ -634,6 +645,7 @@ class FeatureBuilder:
             self.full[new] = values if src in cat else values.astype(float)
             existing.add(new)
             added.append(new)
+            self.source[new] = name
             self.descriptions[new] = desc
 
         for c in num + cat[:5]:
@@ -647,6 +659,7 @@ class FeatureBuilder:
         self.full[new] = values
         added.append(new)
         self.descriptions[new] = f"сколько часов назад было последнее измерение {name}"
+        self.full = self.full.copy()
         hit = float(merged[num[0]].notna().mean()) if num else float(merged[cat[0]].notna().mean())
         self.report.append({"table": name, "mode": "asof_backward", "keys": base_keys, "time": d_time,
                             "event_time": self.event_time, "step": str(step), "added": len(added),
@@ -665,6 +678,98 @@ class FeatureBuilder:
             return False
         city = dim.groupby(d_time)[num].mean().reset_index()
         return self._asof(f"{name}_all", city, [], d_time)
+
+    # --- совпадения между таблицами ---
+    def cross_matches(self, exclude: set, max_features: int = 30) -> None:
+        """Пары категориальных колонок из РАЗНЫХ таблиц с общим словарём значений: target_gender объявления и
+        user_gender пользователя, target_age_group и age_group, target_interests и interests (списки).
+        Таргетинг «совпал / не совпал» модель сама из двух колонок не соберёт — даём флаг и пересечение."""
+        def norm(series):
+            return series.astype(str).str.strip().str.lower().where(series.notna(), None)
+
+        def tokens(values):
+            return values.str.split(r"\s*[,;|/]\s*")
+
+        cols = [c for c in self.full.columns if c not in exclude and c not in self.protected and not c.startswith("__")
+                and self.full[c].dtype == object and 1 < self.full[c].nunique(dropna=True) <= 5000]
+        cols = cols[:80]
+        normed = {c: norm(self.full[c]) for c in cols}
+        listy = {c: bool(normed[c].dropna().head(3000).str.contains(r"[,;|]").mean() > 0.3) for c in cols}
+        vocab = {}
+        for c in cols:
+            v = normed[c].dropna()
+            vocab[c] = set(tokens(v.head(20000)).explode().dropna().unique()) if listy[c] else set(v.unique())
+        made = 0
+        for i, a in enumerate(cols):
+            for b in cols[i + 1:]:
+                if made >= max_features:
+                    break
+                if self.source.get(a) == self.source.get(b):
+                    continue
+                va, vb = vocab[a], vocab[b]
+                if not va or not vb:
+                    continue
+                share = len(va & vb) / min(len(va), len(vb))
+                if share < 0.5:
+                    continue
+                if listy[a] or listy[b]:
+                    ta = tokens(normed[a].fillna(""))
+                    tb = tokens(normed[b].fillna(""))
+                    common = [len(set(x) & set(y) - {""}) for x, y in zip(ta, tb)]
+                    sizes = [len(set(x) | set(y) - {""}) for x, y in zip(ta, tb)]
+                    name = f"match__{a}__{b}__common"
+                    self.full[name] = np.asarray(common, float)
+                    self.full[f"match__{a}__{b}__jaccard"] = np.asarray(common, float) / np.maximum(np.asarray(sizes, float), 1)
+                    self.descriptions[name] = f"сколько общих значений в списках {a} и {b}"
+                    self.descriptions[f"match__{a}__{b}__jaccard"] = f"доля общих значений в списках {a} и {b}"
+                    made += 2
+                else:
+                    name = f"match__{a}__{b}"
+                    # «All»/«Any» в таргетинге означает «подходит всем»
+                    wildcard = normed[a].isin(_WILDCARDS) | normed[b].isin(_WILDCARDS)
+                    eq = ((normed[a] == normed[b]) | wildcard).astype(float)
+                    eq[normed[a].isna() | normed[b].isna()] = np.nan
+                    self.full[name] = eq.to_numpy()
+                    self.descriptions[name] = f"совпадает ли {a} с {b} (1/0)"
+                    made += 1
+                self.report.append({"table": "(совпадения)", "mode": "cross_match", "keys": [a, b],
+                                    "overlap_of_values": round(share, 2)})
+                _log(f"совпадение {a} ~ {b}: общих значений {share:.0%} — добавлен признак", self.log)
+        # Числа и диапазоны: user_age попадает в target_age_group «25-34»?
+        nums = [c for c in self.full.columns if c not in exclude and c not in self.protected and not c.startswith("__")
+                and pd.api.types.is_numeric_dtype(self.full[c]) and not c.startswith(("hist__", "match__"))]
+        for a in cols:
+            if made >= max_features:
+                break
+            parsed = normed[a].str.extract(r"^\s*(\d+(?:\.\d+)?)\s*[-–]\s*(\d+(?:\.\d+)?)\s*$")
+            plus = normed[a].str.extract(r"^\s*(\d+(?:\.\d+)?)\s*\+\s*$")[0]
+            lo = pd.to_numeric(parsed[0], errors="coerce").fillna(pd.to_numeric(plus, errors="coerce"))
+            hi = pd.to_numeric(parsed[1], errors="coerce").fillna(
+                pd.Series(np.where(plus.notna(), np.inf, np.nan), index=plus.index))
+            if lo.notna().mean() < 0.3:
+                continue
+            generic = {"target", "user", "ad", "id", "group", "of", "the", "range", "bucket", "band"}
+            a_words = set(re.split(r"[^a-z0-9]+", a.lower())) - generic
+            for b in nums:
+                if self.source.get(a) == self.source.get(b):
+                    continue
+                if not (a_words & (set(re.split(r"[^a-z0-9]+", b.lower())) - generic)):
+                    continue  # только «одноимённые» по смыслу: target_age_group ~ user_age
+                x = pd.to_numeric(self.full[b], errors="coerce")
+                top = np.inf if np.isinf(hi).any() else hi.max() + 1
+                inside = (x >= lo.min() - 1) & (x <= top)
+                if x.notna().mean() < 0.5 or inside[x.notna()].mean() < 0.9:
+                    continue
+                name = f"match__{b}__in__{a}"
+                flag = ((x >= lo) & (x <= hi)).astype(float)
+                flag[lo.isna() | x.isna()] = np.nan
+                self.full[name] = flag.to_numpy()
+                self.descriptions[name] = f"попадает ли {b} в диапазон {a} (1/0)"
+                self.report.append({"table": "(совпадения)", "mode": "in_range", "keys": [b, a]})
+                _log(f"диапазон: {b} в {a} — добавлен признак", self.log)
+                made += 1
+                break
+        self.full = self.full.copy()
 
     # --- история сущностей без таргета ---
     def entity_history(self, exclude: set, max_entities: int = 6) -> None:
@@ -835,7 +940,7 @@ def prepare(task_path: Path | None, workdir: Path, cli: dict | None = None, log=
     sample.to_csv(sample_out, index=False)
 
     # Ранний ответ-заглушка прямо из БД: если дальше что-то упадёт, файл уже есть.
-    _write_constant(sample, train, target, fallback_paths, log)
+    _write_constant(sample, train, target, fallback_paths, log, description)
 
     # Порядок test — как в sample_submission (по нему проверяется сабмит).
     if id_col and id_col in test.columns and id_col in sample.columns and len(sample) == len(test):
@@ -845,12 +950,27 @@ def prepare(task_path: Path | None, workdir: Path, cli: dict | None = None, log=
             if order.notna().all():
                 test = test.iloc[np.argsort(order.to_numpy(), kind="stable")].reset_index(drop=True)
 
+    dictionary_text: dict[str, str] = {}
     features = [c for c in test.columns if c in train.columns and c != target]
     full = pd.concat([train[features], test[features]], ignore_index=True)
     builder = FeatureBuilder(full, protected={id_col} if id_col else set(), log=log)
     _log(f"время события: {builder.event_time}", log)
     dims = {name: frame for name, frame in frames.items()
             if name not in {roles["train"].name, roles["test"].name, roles["sample"].name if roles["sample"] else None}}
+    for name, frame in list(dims.items()):  # таблица-словарь (column, description, ...) — описания, а не данные
+        low = {str(c).lower(): c for c in frame.columns}
+        col_key = next((low[k] for k in ("column", "column_name", "feature", "field", "attribute") if k in low), None)
+        desc_key = next((low[k] for k in ("description", "description_ru", "desc", "comment") if k in low), None)
+        if col_key and desc_key and len(frame) < 5000:
+            for _, row in frame.iterrows():
+                if pd.notna(row[desc_key]):
+                    text = str(row[desc_key])
+                    unit = row.get(low.get("unit")) if low.get("unit") else None
+                    if unit is not None and pd.notna(unit) and str(unit).strip():
+                        text += f" [{unit}]"
+                    dictionary_text.setdefault(str(row[col_key]), text)
+            dims.pop(name)
+            _log(f"{name}: словарь данных ({len(frame)} описаний колонок) — описания переданы агенту", log)
     joined = set()
     for _ in range(3):  # цепочки: ads -> campaigns
         progress = False
@@ -876,6 +996,10 @@ def prepare(task_path: Path | None, workdir: Path, cli: dict | None = None, log=
             except Exception as exc:
                 _log(f"{name}: не присоединена ({type(exc).__name__}: {exc})", log)
     try:
+        builder.cross_matches(exclude={target})
+    except Exception as exc:
+        _log(f"признаки совпадения не построены: {exc}", log)
+    try:
         builder.entity_history(exclude={target})
     except Exception as exc:
         _log(f"история сущностей не построена: {exc}", log)
@@ -899,7 +1023,13 @@ def prepare(task_path: Path | None, workdir: Path, cli: dict | None = None, log=
     rows = []
     for c in out_test.columns:
         role = "id" if c == id_col else "feature"
-        desc = builder.descriptions.get(c) or comments.get((roles["train"].name, c)) or ""
+        raw = c.split("__")[1] if "__" in c else c
+        desc = (comments.get((roles["train"].name, c)) or dictionary_text.get(c) or builder.descriptions.get(c)
+                or "")
+        if not desc and raw in dictionary_text:
+            desc = dictionary_text[raw]
+        elif raw in dictionary_text and dictionary_text[raw] not in desc:
+            desc = f"{desc}; {dictionary_text[raw]}"
         rows.append({"feature": c, "role": role, "description_ru": desc[:200]})
     rows.append({"feature": target, "role": "target", "description_ru": comments.get((roles["train"].name, target), "")})
     pd.DataFrame(rows).to_csv(workdir / "data_dictionary.csv", index=False)
@@ -951,16 +1081,24 @@ def _make_holdout(train, test, target, id_col, spec, workdir, log=None):
     return new_train, new_test.drop(columns=[target]), sample
 
 
-def _write_constant(sample: pd.DataFrame, train: pd.DataFrame, target: str, paths, log=None) -> None:
+def _write_constant(sample: pd.DataFrame, train: pd.DataFrame, target: str, paths, log=None,
+                    description: str = "") -> None:
     if not paths or target not in train.columns or len(sample.columns) < 2:
         return
     y = train[target]
     out = sample.copy()
     col = out.columns[1]
     numeric = pd.to_numeric(y, errors="coerce")
+    wants_proba = bool(re.search(r"вероятн|probab|auc|average[\s_-]*precision|log[\s_-]*loss", description, re.I))
     if numeric.notna().mean() > 0.99:
-        uniq = set(numeric.dropna().unique().tolist())
-        out[col] = float(numeric.mean()) if uniq <= {0, 1} else float(numeric.median())
+        values = numeric.dropna()
+        integer = bool(len(values)) and np.allclose(values, np.round(values))
+        if set(values.unique().tolist()) <= {0, 1} and wants_proba:
+            out[col] = float(values.mean())            # вероятность класса 1
+        elif integer and values.nunique() <= 30:
+            out[col] = int(values.mode().iloc[0])      # метка класса — целым числом, не «2.0»
+        else:
+            out[col] = float(values.median())          # регрессия: медиана (оптимум MAE, разумно для RMSE)
     else:
         out[col] = y.mode().iloc[0]
     for path in paths:

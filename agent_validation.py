@@ -14,17 +14,22 @@ import pandas as pd
 from sklearn.model_selection import RepeatedKFold, RepeatedStratifiedKFold, StratifiedKFold, train_test_split
 
 
-def _time_like_column(train: pd.DataFrame, test: pd.DataFrame, cols: list[str]) -> tuple[str, pd.Series] | None:
-    """Ищем столбец, где все значения test строго больше всех значений train."""
-    best = None
+def _time_like_columns(train: pd.DataFrame, test: pd.DataFrame, cols: list[str]) -> list[tuple[str, pd.Series]]:
+    """Все столбцы, где test целиком «позже» train; сначала — с наименьшей долей уникальных (периоды),
+    но подсказка AGENT_TIME_COLUMN (время события, найденное адаптером БД) — первой."""
+    found = []
     for col in cols:
         tr, te = train[col], test[col]
         values_tr = pd.to_numeric(tr, errors="coerce")
         values_te = pd.to_numeric(te, errors="coerce")
         if values_tr.notna().mean() < 0.95 or values_te.notna().mean() < 0.95:
             if tr.dtype == object and any(k in col.lower() for k in ("date", "time", "дата")):
-                values_tr = pd.to_datetime(tr, errors="coerce")
-                values_te = pd.to_datetime(te, errors="coerce")
+                # Текст без цифр («Morning» в time_of_day) — не дата; иначе dateutil разбирает каждую строку минутами.
+                probe = tr.dropna().astype(str).head(500)
+                if probe.empty or probe.str.contains(r"\d{1,4}[-/.:]\d{1,2}").mean() < 0.9:
+                    continue
+                values_tr = pd.to_datetime(tr, errors="coerce", format="mixed")
+                values_te = pd.to_datetime(te, errors="coerce", format="mixed")
                 if values_tr.notna().mean() < 0.95 or values_te.notna().mean() < 0.95:
                     continue
                 epoch = pd.Timestamp(0)
@@ -35,10 +40,16 @@ def _time_like_column(train: pd.DataFrame, test: pd.DataFrame, cols: list[str]) 
         # test «позже» train: строго позже или с общей только граничной точкой (тот же день на стыке)
         later = values_te.min() > values_tr.max() or (values_te.min() >= values_tr.max() and values_te.quantile(0.05) > values_tr.quantile(0.95))
         if later and values_tr.nunique() > 1:
-            share = values_tr.nunique() / len(values_tr)
-            if best is None or share < best[2]:
-                best = (col, values_tr, share)
-    return (best[0], best[1]) if best else None
+            found.append((col, values_tr, values_tr.nunique() / len(values_tr)))
+    hint = os.getenv("AGENT_TIME_COLUMN")
+    found.sort(key=lambda t: (t[0] != hint, t[2]))
+    return [(col, values) for col, values, _ in found]
+
+
+def _time_like_column(train: pd.DataFrame, test: pd.DataFrame, cols: list[str]) -> tuple[str, pd.Series] | None:
+    """Ищем столбец, где все значения test строго больше всех значений train."""
+    found = _time_like_columns(train, test, cols)
+    return found[0] if found else None
 
 
 def _take_periods(values: pd.Series, upper, share: float, n: int):
@@ -61,9 +72,9 @@ def choose_split(task, train: pd.DataFrame, test: pd.DataFrame, seed: int = 42, 
     y = train[task.target]
     n = len(train)
     idx = np.arange(n)
-    time_col = _time_like_column(train, test, task.feature_cols)
-    if time_col is not None:
-        col, values = time_col
+    # Перебираем кандидатов: если на первом (например, редкая дата из справочника) фолды не собрались,
+    # пробуем следующий, а не уходим сразу в случайный k-fold.
+    for col, values in _time_like_columns(train, test, task.feature_cols):
         folds, upper = [], None
         for _ in range(max(1, n_folds)):
             threshold = _take_periods(values, upper, valid_frac, n)

@@ -24,6 +24,7 @@ ARGS=()
 [ -f task.md ] && ARGS+=(task.md)
 [ -n "$BUDGET" ] && ARGS+=(--time-budget "$BUDGET")
 [ "${OFFLINE:-0}" = "1" ] && ARGS+=(--offline)
+[ -n "${NJOBS:-}" ] && ARGS+=(--n-jobs "$NJOBS")   # два прогона параллельно на 8 CPU: NJOBS=4
 if [ "$MODE" = "holdout" ]; then export AGENT_DEV_HOLDOUT=auto; else unset AGENT_DEV_HOLDOUT; fi
 echo "прогон: $RUN (режим $MODE, python $PY)"
 nohup "$PY" "$ROOT/solution.py" "${ARGS[@]}" > report.json 2> log.txt &
