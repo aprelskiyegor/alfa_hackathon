@@ -828,6 +828,9 @@ def prepare(task_path: Path | None, workdir: Path, cli: dict | None = None, log=
         id_col = next((c for c in test.columns if _looks_like_key(c) and test[c].is_unique), None)
     if sample is None:
         sample = pd.DataFrame({id_col: test[id_col], target: 0})
+    holdout = os.getenv("AGENT_DEV_HOLDOUT")
+    if holdout:  # режим разработки: последний период train -> «скрытый» test с ответами в holdout_answers.csv
+        train, test, sample = _make_holdout(train, test, target, id_col, holdout, workdir, log)
     sample_out = workdir / "sample_submission.csv"
     sample.to_csv(sample_out, index=False)
 
@@ -916,6 +919,36 @@ def prepare(task_path: Path | None, workdir: Path, cli: dict | None = None, log=
     (workdir / "db_report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     _log(f"готово за {report['seconds']}s: train {out_train.shape}, test {out_test.shape}", log)
     return Prepared(task_md=task_md, workdir=workdir, report=report)
+
+
+def _make_holdout(train, test, target, id_col, spec, workdir, log=None):
+    """Локальная проверка без отправок: отрезаем от train последний по времени кусок такого же размера,
+    как настоящий test (или долю spec, например 0.2), и прячем его ответы. Настоящий test не используется."""
+    time_col = _event_time(train, {id_col, target})
+    try:
+        share = float(spec)
+    except ValueError:
+        share = len(test) / max(len(train) + len(test), 1)
+    share = min(max(share, 0.05), 0.5)
+    if time_col is not None:
+        order = train[time_col].sort_values(kind="stable").index
+        cut_at = train.loc[order[int(len(order) * (1 - share))], time_col]
+        is_test = (train[time_col] >= cut_at).to_numpy()
+        how = f"по времени {time_col} >= {cut_at}"
+    else:  # без времени — случайная доля, как сделала бы и валидация
+        is_test = np.random.default_rng(0).uniform(size=len(train)) < share
+        how = "случайно (колонки времени нет)"
+    new_test = train.loc[is_test].reset_index(drop=True)
+    new_train = train.loc[~is_test].reset_index(drop=True)
+    if id_col is None or id_col not in new_test.columns:
+        id_col = id_col or "row_id"
+        new_test[id_col] = np.arange(len(new_test))
+    answers = new_test[[id_col, target]]
+    answers.to_csv(workdir / "holdout_answers.csv", index=False)
+    sample = answers.assign(**{target: 0}).sample(frac=1, random_state=1).reset_index(drop=True)
+    _log(f"РЕЖИМ ОТЛОЖЕННОЙ ВЫБОРКИ: train {len(new_train)}, скрытый test {len(new_test)} ({how}); "
+         f"ответы в {workdir / 'holdout_answers.csv'}", log)
+    return new_train, new_test.drop(columns=[target]), sample
 
 
 def _write_constant(sample: pd.DataFrame, train: pd.DataFrame, target: str, paths, log=None) -> None:
