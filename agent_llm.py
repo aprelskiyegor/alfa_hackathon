@@ -35,7 +35,11 @@ class LLM:
             self.extra_body = json.loads(os.getenv("AGENT_EXTRA_BODY", '{"reasoning": {"enabled": false}}'))
         except json.JSONDecodeError:
             self.extra_body = {}
-        self.max_cost = float(os.getenv("AGENT_MAX_COST", 60))  # ₽ на запуск: дневной бюджет 600 ₽ общий на команду
+        # ₽ на один запуск (одну задачу). Дневной лимит команды 200 ₽ на все запуски: отправка = 2 задачи,
+        # 3 отправки в день -> 6 запусков x 25 ₽ = 150 ₽, ~50 ₽ остаётся на разработку. По замерам Олега вызов
+        # стоит ~0.2 ₽ (промпт ~5k токенов, reasoning выключен) — 25 ₽ хватает на ~100 ответов за 2 часа.
+        # При исчерпании агент не падает: после 3 отказов LLM раунды делает offline-плейбук.
+        self.max_cost = float(os.getenv("AGENT_MAX_COST", 25))
         self.cost = 0.0
         self.timeout = timeout or float(os.getenv("AGENT_LLM_TIMEOUT", 900 if self.provider == "ollama" else 240))
         self.max_total_tokens = max_total_tokens or int(os.getenv("AGENT_MAX_TOKENS", 400_000))
