@@ -9,3 +9,16 @@ tests/last_llm_request.json
 .DS_Store
 .idea/
 dist/
+
+# Local development, private access and final-stage evidence
+runs/
+.pytest_cache/
+.uv-cache/
+.env.*
+!.env.example
+.secrets/
+*.pem
+*.key
+ChatExport*/
+*.joblib
+**/submission.csv
