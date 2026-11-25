@@ -1,6 +1,0 @@
-*
-!Dockerfile
-!requirements-mvp.txt
-!solution.py
-!ruzik_agent/
-!ruzik_agent/*.py
