@@ -58,7 +58,11 @@ def _metric_from_text(text: str, task_type: str, n_classes: int) -> str:
     patterns = [
         ("rmsle", r"rmsle|root mean squared log"),
         ("rmse", r"\brmse\b|root mean squared error"),
-        ("mape", r"\bmape\b"),
+        ("smape", r"\bsmape\b|symmetric[\s_-]*mean[\s_-]*absolute[\s_-]*percentage"),
+        ("wape", r"\bwape\b|weighted[\s_-]*absolute[\s_-]*percentage"),
+        ("medae", r"\bmedae\b|median[\s_-]*absolute[\s_-]*error"),
+        ("mape", r"\bmape\b|mean[\s_-]*absolute[\s_-]*percentage"),
+        ("mse", r"\bmse\b|(?<!root )mean[\s_-]*squared[\s_-]*error"),
         ("mae", r"\bmae\b|mean absolute error"),
         ("r2", r"\br2\b|r²|r\^2"),
         ("macro_f1", r"macro[\s_-]*f1|f1[\s_-]*macro|average=[\"']macro"),
@@ -67,6 +71,11 @@ def _metric_from_text(text: str, task_type: str, n_classes: int) -> str:
         ("average_precision", r"average[\s_-]*precision|pr[\s_-]*auc|precision[\s_-]*recall[\s_-]*auc|\bap\b"),
         ("roc_auc", r"roc[\s_-]*auc|(?<!pr-)(?<!pr_)(?<!pr )(?<!pr)\bauc\b|gini"),
         ("log_loss", r"log[\s_-]*loss|logloss|cross[\s_-]*entropy"),
+        ("balanced_accuracy", r"balanced[\s_-]*accuracy"),
+        ("mcc", r"\bmcc\b|matthews"),
+        ("cohen_kappa", r"kappa"),
+        ("recall", r"\brecall\b|полнот"),
+        ("precision", r"(?<!average )(?<!average_)\bprecision\b(?![\s_-]*recall)"),
         ("accuracy", r"\baccuracy\b|точност"),
         ("f1", r"\bf1\b"),
     ]
@@ -82,8 +91,8 @@ def _metric_from_text(text: str, task_type: str, n_classes: int) -> str:
                 if (METRICS[name].task_type == task_type)]
         if hits:
             name = min(hits)[1]
-            if name == "f1" and n_classes > 2:
-                name = "macro_f1"
+            if name == "f1" and (n_classes > 2 or re.search(r"average\s*=\s*[\"']?macro|macro", scope)):
+                name = "macro_f1"  # «f1_score(..., average='macro')» — macro даже при двух классах
             return name
     if task_type == "regression":
         return "rmse"
@@ -269,8 +278,8 @@ def discover(task_path: Path) -> tuple[Task, pd.DataFrame, pd.DataFrame]:
     if not says_cls and not says_reg:
         # Нет слов «регрессия/классификация» — решает названная метрика: иначе целые минуты с <=30
         # значениями (response_time_minutes) ушли бы в классификацию.
-        says_reg = bool(re.search(r"\bmae\b|\brmse\b|\bmse\b|rmsle|\bmape\b|mean[\s_]absolute|mean[\s_]squared|\br2\b", lower))
-        says_cls = bool(re.search(r"\bf1\b|accuracy|\bauc\b|log[\s_-]*loss|average[\s_-]*precision|precision", lower))
+        says_reg = bool(re.search(r"\bmae\b|\brmse\b|\bmse\b|rmsle|\bs?mape\b|\bwape\b|\bmedae\b|mean[\s_]absolute|mean[\s_]squared|median[\s_]absolute|\br2\b", lower))
+        says_cls = bool(re.search(r"\bf1\b|accuracy|\bauc\b|log[\s_-]*loss|average[\s_-]*precision|precision|\brecall\b|\bmcc\b|matthews|kappa", lower))
     if y.dtype == object or y.dtype == bool or str(y.dtype) == "category":
         task_type = "classification"
     elif says_reg and not says_cls:

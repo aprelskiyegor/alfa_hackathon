@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
-from sklearn.metrics import confusion_matrix, precision_recall_fscore_support
+from sklearn.metrics import average_precision_score, confusion_matrix, precision_recall_fscore_support, roc_auc_score
 
 from agent_metrics import score
 
@@ -75,6 +75,25 @@ def diagnose(task, model, X_fit, y_fit, X_valid, y_valid, valid_pred, raw_valid:
         show = [c for c in list(out.get("feature_importance_top", {}))[:6] if c in raw_valid.columns]
         out["largest_errors"] = [{"y": round(float(y[i]), 3), "pred": round(float(p[i]), 3),
                                   **{c: (str(raw_valid.iloc[i][c])[:30]) for c in show}} for i in worst]
+    elif getattr(task, "output_mode", "") == "proba" and len(task.classes) == 2:
+        # Метрика по вероятностям (AP, ROC-AUC, logloss): метки по порогу 0.5 и матрица ошибок здесь вводят LLM
+        # в заблуждение («модель предсказывает только класс 0 — включи balanced»). Показываем, есть ли сигнал вообще.
+        classes = [str(c) for c in task.classes]
+        y = (np.asarray(y_valid).astype(str) == classes[1]).astype(int)
+        p = np.asarray(valid_pred)[:, 1]
+        base = float(y.mean())
+        sigma = float(np.sqrt(base * (1 - base) / max(len(y), 1)))
+        order = np.argsort(-p)
+        top = {f"precision_top_{q}%": round(float(y[order[:max(1, int(len(y) * q / 100))]].mean()), 4) for q in (1, 5, 10)}
+        auc = float(roc_auc_score(y, p)) if 0 < y.sum() < len(y) else 0.5
+        ap = float(average_precision_score(y, p)) if y.sum() else 0.0
+        excess = ap - base
+        out["signal_check"] = {
+            "positive_rate": round(base, 4), "average_precision": round(ap, 4), "roc_auc": round(auc, 4),
+            "ap_minus_positive_rate": round(excess, 4), "random_sigma": round(sigma, 4), **top,
+            "verdict": ("СИГНАЛА НЕТ: AP в пределах 3σ от доли класса, ROC-AUC≈0.5 — тюнинг и балансировка бесполезны, "
+                        "нужны новые признаки из истории сущностей/связей или простая модель")
+            if excess < 3 * sigma and abs(auc - 0.5) < 0.02 else "сигнал есть: улучшай ранжирование (признаки, TE)"}
     else:
         classes = [str(c) for c in task.classes]
         labels = np.asarray(classes)[np.argmax(valid_pred, axis=1)]

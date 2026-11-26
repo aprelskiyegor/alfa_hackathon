@@ -109,7 +109,7 @@ class Model:
             raise ValueError("target_transform=gamma поддерживается только для family=lightgbm")
         # Метрика MAE: по умолчанию учим медиану (L1), а не среднее (L2) — оптимум MAE это медиана.
         # Явно заданный в params objective/loss (LLM, тюнинг) не перетирается.
-        self.l1 = regression and getattr(task, "metric", None) == "mae" and self.transform != "gamma"
+        self.l1 = regression and getattr(task, "metric", None) in {"mae", "medae", "wape"} and self.transform != "gamma"
         self._init = None
 
     # --- таргет ---
@@ -316,8 +316,19 @@ class Model:
         params["categorical_features"] = self._hgb_mask if any(self._hgb_mask) else None
         if self.l1:
             params.setdefault("loss", "absolute_error")
+        # У HGB нет колбэка времени: учим порциями (warm_start) и останавливаемся по бюджету опыта — иначе на
+        # больших данных с L1-loss один опыт шёл 856 с (ревью) и мог вывести весь прогон за 2 часа.
+        total = int(params.pop("max_iter", 100))
+        params["warm_start"] = True
         est = (HistGradientBoostingClassifier if self.task.task_type == "classification" else HistGradientBoostingRegressor)(**params)
-        est.fit(Xn.iloc[tr].to_numpy(float), y[tr], sample_weight=w_tr)
+        Xtr = Xn.iloc[tr].to_numpy(float)
+        done = 0
+        while done < total:
+            done = min(total, done + max(25, total // 8))
+            est.set_params(max_iter=done)
+            est.fit(Xtr, y[tr], sample_weight=w_tr)
+            if est.n_iter_ < done or budget.expired:  # ранняя остановка сработала или кончилось время опыта
+                break
         self.model = est
         self.best_iteration = int(est.n_iter_)
         self.importance = {}  # у HGB нет встроенной важности; permutation importance — дорого
