@@ -683,34 +683,51 @@ class Agent:
         nxt = p[order[ends[k] + 1]] if ends[k] + 1 < len(order) else 0.0
         return float((p[order[ends[k]]] + nxt) / 2), float(f1[k])
 
+    # Бинарные метрики по меткам, у которых оптимальный порог обычно не 0.5 (при дисбалансе — сильно ниже).
+    # recall/precision сюда не входят: их максимум вырожден (всё — положительный класс / почти ничего).
+    THRESHOLD_METRICS = {"f1", "macro_f1", "weighted_f1", "mcc", "balanced_accuracy", "cohen_kappa"}
+
     def _binary_threshold(self, members: list[str]) -> float | None:
-        """Бинарная F1: порог вместо argmax (0.5), если он честно обобщается — выбор на одном фолде, проверка на других."""
+        """Порог вместо argmax (0.5) для бинарных метрик по меткам, если он честно обобщается: выбор на одном
+        фолде, проверка на других. Раньше — только для F1; balanced accuracy / MCC / kappa / macro-F1 при
+        дисбалансе оставались с порогом 0.5."""
+        from agent_metrics import METRICS
+
         t = self.task
-        if t.metric != "f1" or len(t.classes) != 2 or t.output_mode != "label" or len(self.split["folds"]) < 2:
+        if (t.metric not in self.THRESHOLD_METRICS or len(t.classes) != 2 or t.output_mode != "label"
+                or len(self.split["folds"]) < 2):
             return None
-        pos = str(t.classes[1])
+        classes = [str(c) for c in t.classes]
+        pos = classes[1]
+        fn = METRICS[t.metric].fn
         folds = []
         for i, (_, valid_idx) in enumerate(self.split["folds"]):
             p = np.mean([self.fold_preds[m][i] for m in members], axis=0)[:, 1].astype(float)
-            folds.append((self.y.iloc[valid_idx].astype(str).to_numpy() == pos, p))
+            folds.append((self.y.iloc[valid_idx].astype(str).to_numpy(), p))
 
-        def f1_at(truth, p, thr):
-            pred = p >= thr
-            denom = truth.sum() + pred.sum()
-            return 2 * (truth & pred).sum() / denom if denom else 0.0
+        def metric_at(truth, p, thr):
+            hit = (p >= thr).astype(float)
+            return float(fn(truth, np.c_[1.0 - hit, hit], classes))
+
+        def best_thr(truth, p):
+            if t.metric == "f1":
+                return self._best_f1_threshold(truth == pos, p)[0]
+            grid = np.unique(np.r_[np.quantile(p, np.linspace(0.01, 0.99, 99)), 0.5])
+            values = [metric_at(truth, p, g) for g in grid]
+            return float(grid[int(np.argmax(values))])
 
         gains, chosen = [], []
         for a, (truth_a, p_a) in enumerate(folds):
-            thr, _ = self._best_f1_threshold(truth_a, p_a)
+            thr = best_thr(truth_a, p_a)
             chosen.append(thr)
             for b, (truth_b, p_b) in enumerate(folds):
                 if b != a:
-                    gains.append(f1_at(truth_b, p_b, thr) - f1_at(truth_b, p_b, 0.5))
+                    gains.append(metric_at(truth_b, p_b, thr) - metric_at(truth_b, p_b, 0.5))
         thr = float(np.median(chosen))
         if np.mean(gains) <= 0:
-            self.log(f"Порог F1 не обобщается (выигрыш на невиденных фолдах {np.round(gains, 4).tolist()}) — оставляем 0.5")
+            self.log(f"Порог {t.metric} не обобщается (выигрыш на невиденных фолдах {np.round(gains, 4).tolist()}) — оставляем 0.5")
             return None
-        self.log(f"Порог F1 для класса {pos}: {thr:.4f} вместо 0.5; выигрыш на невиденных фолдах {np.round(gains, 4).tolist()}")
+        self.log(f"Порог {t.metric} для класса {pos}: {thr:.4f} вместо 0.5; выигрыш на невиденных фолдах {np.round(gains, 4).tolist()}")
         return thr
 
     def _refit(self, record: dict, seconds: float, seed: int):

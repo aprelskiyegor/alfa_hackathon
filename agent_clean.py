@@ -127,7 +127,8 @@ def clean_values(train: pd.DataFrame, test: pd.DataFrame, id_col, target, numeri
                     tr, te, merged = _unify_case(tr, te)
                     if merged:
                         report["unified_spelling"][c] = merged
-        if pd.api.types.is_numeric_dtype(tr) and pd.api.types.is_numeric_dtype(te):
+        if (pd.api.types.is_numeric_dtype(tr) and pd.api.types.is_numeric_dtype(te)
+                and not pd.api.types.is_bool_dtype(tr) and not pd.api.types.is_bool_dtype(te)):
             inf = int(np.isinf(tr.astype(float)).sum() + np.isinf(te.astype(float)).sum())
             if inf:
                 tr = tr.astype(float).replace([np.inf, -np.inf], np.nan)
@@ -182,7 +183,8 @@ def clean_values(train: pd.DataFrame, test: pd.DataFrame, id_col, target, numeri
                                "в событийных данных повторы законны")
     for c in feats:
         s = train[c]
-        if pd.api.types.is_numeric_dtype(s) and s.notna().sum() > 50:
+        # bool — тоже numeric для pandas, но quantile на bool падает (TypeError), и вся очистка отменялась
+        if pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_bool_dtype(s) and s.notna().sum() > 50:
             neg = float((s < 0).mean())
             if 0 < neg < 0.02:
                 report["notes"].append(f"{c}: {neg:.1%} отрицательных значений при положительных остальных — "

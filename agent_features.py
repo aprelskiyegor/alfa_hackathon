@@ -291,12 +291,16 @@ def find_entity_keys(train: pd.DataFrame, test: pd.DataFrame, feature_cols: list
             return None
         if task_type == "regression":
             frame = pd.DataFrame({"k": kt, "y": y})
-            resid = frame["y"] - frame.groupby("k")["y"].transform("mean")
+            # leave-one-out: среднее группы без самой строки. С собственной строкой почти уникальный ключ из
+            # непрерывных значений (traffic_volume, weather_impact_score__mean24) выглядел «однородным».
+            resid = (frame["y"] - frame.groupby("k")["y"].transform("mean")) * (size / (size - 1)).where(size > 1)
             purity = 1 - float(np.sqrt(np.nanmean(resid[rep] ** 2)) / total)
         else:
             frame = pd.DataFrame({"k": kt[rep], "y": y[rep]})
-            top = frame.groupby(["k", "y"]).size().groupby(level=0).max().sum()
-            purity = float(top / rep.sum())
+            counts = frame.groupby(["k", "y"]).size()
+            top = counts.groupby(level=0).max()
+            groups = counts.groupby(level=0).sum()
+            purity = float((top - 1).sum() / max((groups - 1).sum(), 1))  # leave-one-out, как и для регрессии
         return {"cols": list(cols), "test_rows_with_known_key": round(match, 3), "train_rows_repeated": round(float(rep.mean()), 3),
                 "target_purity_within_key": round(purity, 3), "score": match * float(rep.mean()) * purity}
 

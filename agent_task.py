@@ -264,6 +264,17 @@ def discover(task_path: Path) -> tuple[Task, pd.DataFrame, pd.DataFrame]:
     for name, info in dictionary.items():
         if str(info.get("role", "")).lower() in {"id", "identifier"} and name in test.columns:
             id_col = name
+    if id_col:
+        # id — строкой, как в sample_submission: read_csv превращает «00042» в 42, и сабмит с такими id не
+        # совпадает с ответами (и с ранней заглушкой из БД, где id записан текстом).
+        for frame, path in ((train, train_path), (test, test_path)):
+            if id_col in frame.columns:
+                try:
+                    raw = pd.read_csv(path, usecols=[id_col], dtype=str)[id_col]
+                    if len(raw) == len(frame):
+                        frame[id_col] = raw.to_numpy()
+                except Exception:  # noqa: BLE001 — id остаётся как прочитан
+                    pass
 
     candidates = [c for c in train.columns if c not in test.columns and c != id_col]
     target = next((c for c in sample_cols[1:] if c in candidates), None)

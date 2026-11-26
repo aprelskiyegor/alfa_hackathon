@@ -109,7 +109,11 @@ class Model:
             raise ValueError("target_transform=gamma поддерживается только для family=lightgbm")
         # Метрика MAE: по умолчанию учим медиану (L1), а не среднее (L2) — оптимум MAE это медиана.
         # Явно заданный в params objective/loss (LLM, тюнинг) не перетирается.
-        self.l1 = regression and getattr(task, "metric", None) in {"mae", "medae", "wape"} and self.transform != "gamma"
+        # MAPE/SMAPE: тоже L1 — их оптимум ближе к медиане, чем к среднему; для MAPE ещё веса 1/|y| в fit
+        # (взвешенная медиана — точный оптимум MAPE). Раньше MAPE учился на L2 (среднее) и завышал прогноз.
+        self.l1 = (regression and getattr(task, "metric", None) in {"mae", "medae", "wape", "mape", "smape"}
+                   and self.transform != "gamma")
+        self.mape_weights = regression and getattr(task, "metric", None) == "mape"
         self._init = None
 
     # --- таргет ---
@@ -194,6 +198,11 @@ class Model:
             self._categories = {c: Xp[c].cat.categories for c in self.cats if str(Xp[c].dtype) == "category"}
         weights = _sample_weight(np.asarray(y), self.spec.get("class_weight", "none")) \
             if self.task.task_type == "classification" else None
+        if self.mape_weights:
+            a = np.abs(np.asarray(y, float))
+            nz = a[a > 0]
+            w_mape = 1.0 / np.maximum(a, float(np.quantile(nz, 0.01)) if len(nz) else 1.0)
+            weights = w_mape / w_mape.mean()
 
         use_es = n_estimators is None and self.family in {"lightgbm", "catboost", "xgboost"}
         if use_es:
