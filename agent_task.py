@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from agent_clean import MISSING_TOKENS, clean_values
 from agent_metrics import METRICS, normalize_metric
 
 
@@ -213,7 +214,9 @@ def _expand_text(train: pd.DataFrame, test: pd.DataFrame, skip: set, top_words: 
         both = pd.concat([train[c], test[c]], ignore_index=True).fillna("").astype(str).str.lower()
         tokens = both.str.findall(r"\w+")
         counts = pd.Series([t for row in tokens for t in set(row)]).value_counts()
-        vocab = [w for w, k in counts.items() if k >= max(5, 0.005 * len(both))][:top_words]
+        # При равной частоте — по алфавиту: порядок из set зависит от запуска, и CatBoost давал разный скор.
+        ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        vocab = [w for w, k in ranked if k >= max(5, 0.005 * len(both))][:top_words]
         feats = {f"{c}__len": both.str.len(), f"{c}__words": tokens.str.len()}
         for i, w in enumerate(vocab):
             safe = re.sub(r"\W", "_", w)[:20] or f"t{i}"
@@ -260,6 +263,18 @@ def discover(task_path: Path) -> tuple[Task, pd.DataFrame, pd.DataFrame]:
             raise ValueError(f"Не удалось однозначно определить target: {candidates}")
         target = candidates[0]
 
+    # Очистка значений — до определения типа задачи: таргет мог прийти текстом («$1,234») или с пустыми строками.
+    # На копиях: если очистка упадёт на неожиданных данных (на Ames падала), агент работает с сырыми данными.
+    try:
+        clean_train, clean_test = train.copy(), test.copy()
+        values_report = clean_values(clean_train, clean_test, id_col, target)
+        train, test = clean_train, clean_test
+    except Exception as exc:  # noqa: BLE001 — очистка необязательна, решение важнее
+        values_report = {"error": f"{type(exc).__name__}: {exc}"[:300]}
+        # Минимум, без которого обучение падает: строки без таргета («Input contains NaN»).
+        tv = train[target]
+        keep = tv.notna() & ~tv.astype(str).str.strip().str.lower().isin(MISSING_TOKENS | {""})
+        train = train[keep].reset_index(drop=True)
     y = train[target]
     lower = text.lower()
     says_cls = bool(re.search(r"классификац|classification|класс[аы]?\b", lower))
@@ -302,6 +317,7 @@ def discover(task_path: Path) -> tuple[Task, pd.DataFrame, pd.DataFrame]:
                 sample_path=sample_path, dictionary_path=dictionary_path, id_col=id_col, target=target,
                 task_type=task_type, metric=metric, output_mode=output_mode, classes=classes,
                 cat_cols=cat_cols, feature_cols=feature_cols, dictionary=dictionary)
+    cleaning["values"] = values_report
     task.cleaning = cleaning
     return task, train, test
 
@@ -342,7 +358,11 @@ def profile(task: Task, train: pd.DataFrame, test: pd.DataFrame) -> dict:
     if task.task_type == "classification" and dup.any():
         grouped = train.groupby(task.feature_cols, dropna=False)[task.target].nunique()
         conflict = float((grouped > 1).sum() / max(len(grouped), 1))
-    return {"train_rows": len(train), "test_rows": len(test), "n_features": len(task.feature_cols),
+    out = {"train_rows": len(train), "test_rows": len(test), "n_features": len(task.feature_cols),
             "n_categorical": len(task.cat_cols), "target": target,
             "duplicate_feature_rows_share": round(float(dup.mean()), 4),
             "conflicting_label_groups_share": round(conflict, 4), "features": feats}
+    cleaned = getattr(task, "cleaning", {}).get("values")
+    if cleaned and not cleaned.get("error"):  # упавшая очистка — данные сырые, раздел «уже очищено» был бы ложью
+        out["automatic_cleaning"] = cleaned  # что агент уже исправил сам — LLM не должна предлагать это снова
+    return out

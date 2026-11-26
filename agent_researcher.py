@@ -206,15 +206,30 @@ class LLMResearcher:
         self.llm = llm
         self.log = log
         self.run_dir = run_dir
+        self.call_no = 0
+        self.round_calls: list[int] = []  # номера вызовов текущего раунда — связь «ответ → эксперимент»
+
+    def _record(self, started, messages, **extra) -> None:
+        if self.run_dir is None:
+            return
+        record = {"call": self.call_no, "seconds": round(time.time() - started, 1),
+                  "prompt_chars": sum(len(m["content"]) for m in messages),
+                  "prompt_tokens": self.llm.last_prompt_tokens, "reasoning": self.llm.last_reasoning,
+                  "finish_reason": self.llm.last_finish, "note": self.llm.last_note,
+                  "request": messages[-1]["content"], **extra}
+        with open(self.run_dir / "llm_calls.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
     def _chat(self, messages):
         started = time.time()
-        text = self.llm.chat(messages, schema=proposal_json_schema())
-        if self.run_dir is not None:
-            record = {"seconds": round(time.time() - started, 1), "prompt_chars": sum(len(m["content"]) for m in messages),
-                      "prompt_tokens": self.llm.last_prompt_tokens, "request": messages[-1]["content"], "response": text}
-            with open(self.run_dir / "llm_calls.jsonl", "a", encoding="utf-8") as f:
-                f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        self.call_no += 1
+        self.round_calls.append(self.call_no)
+        try:
+            text = self.llm.chat(messages, schema=proposal_json_schema())
+        except Exception as exc:
+            self._record(started, messages, response="", error=f"{type(exc).__name__}: {exc}"[:500])
+            raise
+        self._record(started, messages, response=text)
         self.log(f"LLM ответила за {time.time() - started:.0f}s (prompt ~{self.llm.last_prompt_tokens} токенов; "
                  f"потрачено {self.llm.cost:.2f} ₽ из {self.llm.max_cost:.0f})")
         return text
@@ -244,11 +259,13 @@ class LLMResearcher:
         return text
 
     def propose(self, state: dict) -> dict:
+        self.round_calls = []
         payload = {
             "host_findings": state.get("host_findings", []),
             "task": state["task"], "task_description": state["description"][:4000],
             "data_profile": _compact_profile(state["profile"]), "validation": state["validation"],
-            "train_test_shift": state["shift"],
+            "train_test_shift": state["shift"], "allowed_params": state.get("allowed_params", {}),
+            "knowledge": state.get("knowledge", {}),
             "history": _compact_history(state["history"], state["task"]["maximize"]),
             "history_note": f"показаны лучшие и последние опыты из {len(state['history'])}; applied — что опыт "
                             "РЕАЛЬНО изменил (если там nothing/0 новых столбцов — гипотеза не была проверена)",

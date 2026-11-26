@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
@@ -27,16 +28,26 @@ class LLM:
         self.base_url = (os.getenv("OPENAI_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
         # Локальная Ollama: нативный /api/chat (можно выключить «thinking» и задать размер контекста).
         self.provider = os.getenv("AUTOML_PROVIDER") or ("ollama" if ":11434" in self.base_url else "openai")
-        self.num_ctx = int(os.getenv("OLLAMA_NUM_CTX", 16384))
+        # AGENT_THINK=1 — включить рассуждения и сохранить их для llm_report.md (дольше и дороже, только для разбора).
+        self.think = os.getenv("AGENT_THINK", "0") == "1"
+        self.think_tokens = int(os.getenv("AGENT_THINK_TOKENS", 16000))  # рассуждения тратят тот же лимит ответа
+        self.num_ctx = int(os.getenv("OLLAMA_NUM_CTX", 28672 if self.think else 16384))
+        self.last_reasoning = ""
+        self.last_finish = ""
+        self.last_note = ""
         # Qwen организаторов по умолчанию «думает»: на коротком запросе 295 из 300 токенов ушли в reasoning, ответ
         # пустой; выходные токены в ~30 раз дороже входных. reasoning.enabled=false проверен на прокси — 0 токенов
         # рассуждений, тот же ответ. Переопределяется AGENT_EXTRA_BODY (например '{}' — вернуть рассуждения).
         try:
-            self.extra_body = json.loads(os.getenv("AGENT_EXTRA_BODY", '{"reasoning": {"enabled": false}}'))
+            default_body = json.dumps({"reasoning": {"enabled": self.think}})
+            self.extra_body = json.loads(os.getenv("AGENT_EXTRA_BODY", default_body))
         except json.JSONDecodeError:
             self.extra_body = {}
         self.max_cost = float(os.getenv("AGENT_MAX_COST", 60))  # ₽ на запуск: дневной бюджет 600 ₽ общий на команду
         self.cost = 0.0
+        # Схема ответа: у Ollama работает, а шлюз организаторов с ней терял features/extends_best и портил ключи
+        # (0 из 3 целых ответов с рассуждениями, 1 из 3 без них; без схемы — 3 из 3). JSON проверяет pydantic.
+        self.structured = os.getenv("AGENT_STRUCTURED", "1" if self.provider == "ollama" else "0") != "0"
         self.timeout = timeout or float(os.getenv("AGENT_LLM_TIMEOUT", 900 if self.provider == "ollama" else 240))
         self.max_total_tokens = max_total_tokens or int(os.getenv("AGENT_MAX_TOKENS", 400_000))
         self.used_tokens = 0
@@ -50,21 +61,25 @@ class LLM:
     def chat(self, messages: list[dict], max_tokens: int = 4000, temperature: float = 0.4, retries: int = 2,
              schema: dict | None = None) -> str:
         """schema — JSON Schema ответа: Ollama получает её в `format` (жёстко ограничивает вывод),
-        OpenAI-совместимый API — в `response_format` (прокси организаторов json_schema поддерживает; выключить —
-        AGENT_STRUCTURED=0). Если провайдер отвергнет response_format/extra_body (HTTP 400) — повтор без них."""
+        OpenAI-совместимый API — в `response_format`, только при AGENT_STRUCTURED=1. Если провайдер отвергнет response_format/extra_body (HTTP 400) — повтор без них."""
+        self.last_reasoning = self.last_finish = self.last_note = ""
+        self.last_prompt_tokens = 0
+        think, answer_tokens = self.think, max_tokens
+        if think:
+            max_tokens = max(max_tokens, self.think_tokens)
         if not self.available:
             raise LLMError("LLM недоступна: нет OPENAI_MODEL или исчерпан бюджет токенов/рублей")
         if self.provider == "ollama":
             url = self.base_url.removesuffix("/v1") + "/api/chat"
-            body = {"model": self.model, "messages": messages, "stream": False, "think": False,
+            body = {"model": self.model, "messages": messages, "stream": False, "think": think,
                     "options": {"num_ctx": self.num_ctx, "num_predict": max_tokens, "temperature": temperature}}
-            if schema is not None and os.getenv("AGENT_STRUCTURED", "1") != "0":
+            if schema is not None and self.structured:
                 body["format"] = schema
         else:
             url = f"{self.base_url}/chat/completions"
             body = {"model": self.model, "messages": messages, "max_tokens": max_tokens, "temperature": temperature,
                     **self.extra_body}
-            if schema is not None and os.getenv("AGENT_STRUCTURED", "1") != "0":
+            if schema is not None and self.structured:
                 body["response_format"] = {"type": "json_schema",
                                            "json_schema": {"name": "proposal", "schema": schema}}
         headers = {"Content-Type": "application/json"}
@@ -83,13 +98,24 @@ class LLM:
                         raise LLMError(f"Ollama: {data['error']}")
                     self.used_tokens += int(data.get("prompt_eval_count", 0)) + int(data.get("eval_count", 0))
                     self.last_prompt_tokens = int(data.get("prompt_eval_count", 0))
-                    return data["message"].get("content") or ""
+                    message = data["message"]
+                    content = self._remember(message, message.get("thinking"), data.get("done_reason"))
+                    if not content.strip() and think and attempt < retries:
+                        think = self._answer_without_thinking(body, answer_tokens)
+                        continue
+                    return content
                 usage = data.get("usage") or {}
                 self.cost += float(usage.get("cost") or 0.0)  # прокси организаторов отдаёт стоимость в рублях
                 self.last_prompt_tokens = int(usage.get("prompt_tokens") or 0)
                 self.used_tokens += int(usage.get("total_tokens") or
                                         (sum(len(m["content"]) for m in messages) + max_tokens) // 3)
-                return data["choices"][0]["message"].get("content") or ""
+                message = data["choices"][0]["message"]
+                content = self._remember(message, message.get("reasoning") or message.get("reasoning_content"),
+                                         data["choices"][0].get("finish_reason"))
+                if not content.strip() and think and attempt < retries and self.available:
+                    think = self._answer_without_thinking(body, answer_tokens)
+                    continue
+                return content
             except urllib.error.HTTPError as exc:
                 detail = exc.read().decode("utf-8", "replace")[:300]
                 last = RuntimeError(f"HTTP {exc.code}: {detail}")
@@ -100,13 +126,41 @@ class LLM:
                         body.pop(k, None)
                     self.extra_body = {}
                     continue
+                if exc.code == 400 and self.provider == "ollama" and think and "think" in detail.lower():
+                    self.think = False  # модель не умеет рассуждать отдельно — работаем дальше без этого
+                    think = self._answer_without_thinking(body, answer_tokens)
+                    continue
                 if exc.code < 500 and exc.code != 429:
                     break
                 time.sleep(2 * (attempt + 1))
-            except (urllib.error.URLError, TimeoutError, KeyError, json.JSONDecodeError) as exc:
+            # OSError: URLError, TimeoutError, обрыв соединения; HTTPException: RemoteDisconnected, IncompleteRead;
+            # остальное — ответ неожиданной формы. Любой сбой LLM должен стать LLMError, а не остановить поиск.
+            except (OSError, http.client.HTTPException, ValueError, LookupError, TypeError, AttributeError) as exc:
                 last = exc
                 time.sleep(2 * (attempt + 1))
         raise LLMError(f"LLM не ответила: {type(last).__name__}: {str(last)[:300]}".replace(self.api_key or "\0", "***"))
+
+    def _remember(self, message: dict, reasoning, finish) -> str:
+        """Запоминает рассуждения для журнала и возвращает сам ответ."""
+        content = message.get("content") or ""
+        if not reasoning:
+            reasoning = "\n\n".join(re.findall(r"<think>(.*?)</think>", content, flags=re.DOTALL))
+        if reasoning:
+            self.last_reasoning = "\n\n".join(x for x in (self.last_reasoning, str(reasoning).strip()) if x)
+        self.last_finish = str(finish or "")
+        return content
+
+    def _answer_without_thinking(self, body: dict, max_tokens: int) -> bool:
+        """Рассуждения съели лимит или не поддержаны: тот же запрос без них, чтобы раунд не пропал."""
+        if self.provider == "ollama":
+            body["think"] = False
+            body["options"]["num_predict"] = max_tokens
+        else:
+            if "reasoning" in body:
+                body["reasoning"] = {"enabled": False}
+            body["max_tokens"] = max_tokens
+        self.last_note = "с рассуждениями ответа не было; сделан повторный запрос без рассуждений"
+        return False
 
 
 def extract_json(text: str) -> dict:

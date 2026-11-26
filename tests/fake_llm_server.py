@@ -34,10 +34,14 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         time.sleep(float(sys.argv[2]) if len(sys.argv) > 2 else 0)  # имитация медленной LLM
-        Path(__file__).with_name("last_llm_request.json").write_text(json.dumps(body, ensure_ascii=False, indent=1))
+        Path(__file__).with_name("last_llm_request.json").write_text(json.dumps(body, ensure_ascii=False, indent=1),
+                                                              encoding="utf-8")
         answer = ANSWERS[min(calls["n"], len(ANSWERS) - 1)]
         calls["n"] += 1
-        payload = {"choices": [{"message": {"role": "assistant", "content": answer}}],
+        message = {"role": "assistant", "content": answer}
+        if (body.get("reasoning") or {}).get("enabled"):  # AGENT_THINK=1
+            message["reasoning"] = f"Фейковые рассуждения к ответу {calls['n']}"
+        payload = {"choices": [{"message": message, "finish_reason": "stop"}],
                    "usage": {"total_tokens": sum(len(m["content"]) for m in body["messages"]) // 3}}
         data = json.dumps(payload).encode()
         self.send_response(200)
