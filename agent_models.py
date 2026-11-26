@@ -354,7 +354,16 @@ class Model:
             est = make_pipeline(scaler, LogisticRegression(C=self.params.get("C", 1.0), max_iter=500))
             est.fit(Xn[tr], y[tr], logisticregression__sample_weight=w_tr)
         else:
-            est = make_pipeline(scaler, Ridge(alpha=self.params.get("alpha", 1.0)))
+            if self.params.get("penalty") == "l1":
+                # L1 отбирает признаки среди сотен коллинеарных (mean3/mean24/lag/dev); alpha задаётся в долях
+                # std таргета, чтобы масштаб не зависел от задачи (по ревью: −3% MAE против Ridge в задаче 2)
+                from sklearn.linear_model import Lasso
+
+                r = float(self.params.get("alpha", 0.003))
+                est = make_pipeline(scaler, Lasso(alpha=r * float(np.std(y[tr])) or 1e-3, max_iter=3000, tol=1e-3,
+                                                  selection="random", random_state=self.seed))
+            else:
+                est = make_pipeline(scaler, Ridge(alpha=self.params.get("alpha", 1.0)))
             est.fit(Xn[tr], y[tr])
         self.model = est
         self.best_iteration = None
@@ -460,7 +469,7 @@ def valid_params(family: str) -> set[str]:
 
         names |= set(inspect.signature(ExtraTreesRegressor.__init__).parameters)
     elif family == "linear":
-        names |= {"alpha", "C"}
+        names |= {"alpha", "C", "power", "penalty"}
     names -= {"self", "kwargs"}
     _VALID_PARAMS[family] = names
     return names

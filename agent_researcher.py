@@ -369,6 +369,11 @@ class OfflineResearcher:
             if imbalance >= 3:
                 add("полные balanced-веса классов", {"extends_best": True, "class_weight": "balanced"})
         if best.get("family") == "linear":
+            if task.task_type == "regression" and prof.get("train_rows", 0) * max(prof.get("n_features", 100), 1) < 5e7:
+                for r in (0.003, 0.001, 0.01):
+                    add(f"линейная модель лидирует: L1 (Lasso, alpha={r}·std) отберёт нужные из коллинеарных признаков",
+                        {"extends_best": True, "family": "linear", "params": {"penalty": "l1", "alpha": r}},
+                        strong=r == 0.003)
             add("линейная модель лидирует: Йео-Джонсон делает скошенные признаки ближе к нормальным",
                 {"extends_best": True, "family": "linear", "params": {"power": True}}, strong=True)
             for value in (0.1, 10.0):

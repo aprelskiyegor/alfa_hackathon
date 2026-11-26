@@ -609,13 +609,18 @@ class FeatureBuilder:
         other_dt = [c for c in work.columns if c != d_time and _is_dt(work[c])][:2]
         agg.update({c: "last" for c in other_dt})
         work = work.groupby(tmp + [d_time], dropna=False).agg(agg).reset_index().sort_values(tmp + [d_time])
+        # Датчик молчал (Communication-Loss) — протягиваем последнее известное значение не дальше 24 шагов:
+        # только прошлое, будущее не используется (по ревью: −1.9% MAE в задаче 2)
+        fc = num + cat[:5]
+        work[fc] = work.groupby(tmp, sort=False)[fc].ffill(limit=24) if tmp else work[fc].ffill(limit=24)
+        interval = bool(other_dt)  # у строки есть дата окончания (городское событие): это интервал, а не ряд
         # Шаг ряда: медиана разностей времени внутри сущности (обычно час). Окна — 3 и 24 шага.
         step = work.groupby(tmp)[d_time].diff().dropna() if tmp else work[d_time].diff().dropna()
         step = step.median() if len(step) else pd.Timedelta(hours=1)
         if pd.isna(step) or step <= pd.Timedelta(0):
             step = pd.Timedelta(hours=1)
         roll_cols = []
-        for mult in (3, 24):
+        for mult in (() if interval else (3, 24)):
             window = step * mult
             if tmp:
                 rolled = (work.set_index(d_time).groupby(tmp, sort=False)[num]
@@ -629,7 +634,7 @@ class FeatureBuilder:
                 work[name_r] = rolled[c].to_numpy()
                 roll_cols.append((name_r, f"{c}__mean{mult}"))
         # Лаги на 1 и 3 шага (час назад, три часа назад) для главных показателей ряда
-        lag_src = num[:8]
+        lag_src = [] if interval else num[:8]
         if lag_src:
             grouped = work.groupby(tmp, sort=False)[lag_src] if tmp else work[lag_src]
             for k in (1, 3):
@@ -650,10 +655,17 @@ class FeatureBuilder:
         existing = set(self.full.columns)
         added = []
 
+        # Интервал закончился до события — его признаки не относятся к событию (иначе «последнее начавшееся
+        # событие» работает как метка периода; по ревью: реально идущих событий 61 из 12.9 тыс. строк)
+        ended = (merged[other_dt[0]] < merged["__t"]).to_numpy() if interval else np.zeros(len(merged), bool)
+
         def put(src, label, desc):
             new = _safe_name(existing, name, label)
             values = np.full(len(self.full), np.nan, dtype=object if src in cat else float)
-            values[rows] = merged[src].to_numpy()
+            src_values = merged[src].to_numpy().copy()
+            if interval:
+                src_values = np.where(ended, None if src in cat else np.nan, src_values)
+            values[rows] = src_values
             self.full[new] = values if src in cat else values.astype(float)
             existing.add(new)
             added.append(new)
