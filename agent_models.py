@@ -341,11 +341,20 @@ class Model:
         from sklearn.preprocessing import StandardScaler
 
         Xn = self._linear_matrix(X, fit=True)
+        # power=True: Йео-Джонсон делает скошенные признаки ближе к нормальным — линейной модели это важно
+        # (деревьям — нет, они смотрят только на порядок значений).
+        if self.params.get("power"):
+            from sklearn.preprocessing import PowerTransformer
+
+            scaler = PowerTransformer(method="yeo-johnson", standardize=True)
+            Xn = np.clip(np.nan_to_num(Xn, nan=0.0), -1e6, 1e6)
+        else:
+            scaler = StandardScaler()
         if self.task.task_type == "classification":
-            est = make_pipeline(StandardScaler(), LogisticRegression(C=self.params.get("C", 1.0), max_iter=500))
+            est = make_pipeline(scaler, LogisticRegression(C=self.params.get("C", 1.0), max_iter=500))
             est.fit(Xn[tr], y[tr], logisticregression__sample_weight=w_tr)
         else:
-            est = make_pipeline(StandardScaler(), Ridge(alpha=self.params.get("alpha", 1.0)))
+            est = make_pipeline(scaler, Ridge(alpha=self.params.get("alpha", 1.0)))
             est.fit(Xn[tr], y[tr])
         self.model = est
         self.best_iteration = None

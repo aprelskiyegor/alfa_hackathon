@@ -11,6 +11,7 @@ import copy
 import difflib
 import json
 import os
+from pathlib import Path
 import time
 
 import numpy as np
@@ -95,6 +96,25 @@ def _canonical_params(family: str, params: dict, task) -> dict:
         if not same:
             out[k] = v
     return out
+
+
+_PLAYBOOK_CACHE: dict = {}
+
+
+def _playbook(task_type: str | None) -> str:
+    """Плейбуки playbook_common.md + playbook_<тип>.md лежат рядом с модулем (корень ZIP, без подпапок):
+    набор приёмов предобработки под тип задачи — LLM выбирает из них гипотезы вместо перебора гиперпараметров."""
+    key = task_type or "common"
+    if key not in _PLAYBOOK_CACHE:
+        here = Path(__file__).resolve().parent
+        parts = []
+        for name in ("playbook_common.md", f"playbook_{task_type}.md"):
+            path = here / name
+            if path.is_file():
+                parts.append(path.read_text(encoding="utf-8"))
+        limit = int(os.getenv("AGENT_PLAYBOOK_CHARS", 7000))
+        _PLAYBOOK_CACHE[key] = ("\n\n# Плейбук приёмов под эту задачу\n" + "\n\n".join(parts))[:limit] if parts else ""
+    return _PLAYBOOK_CACHE[key]
 
 
 SYSTEM_PROMPT = """Ты — ведущий ML-исследователь в автономном агенте для табличных задач.
@@ -223,7 +243,7 @@ class LLMResearcher:
     def _fit_prompt(payload: dict, state: dict) -> str:
         """Промпт должен влезать в контекст (у Ollama 16k токенов, ~0.33 токена на символ).
         Урезаем по очереди: историю, детали диагностики, описание задачи, профиль."""
-        limit = int(os.getenv("AGENT_PROMPT_CHARS", 36000)) - len(SYSTEM_PROMPT)
+        limit = int(os.getenv("AGENT_PROMPT_CHARS", 36000)) - len(SYSTEM_PROMPT) - len(_playbook(state["task"].get("task_type")))
         dump = lambda: json.dumps(payload, ensure_ascii=False, default=str, separators=(",", ":"))  # noqa: E731
         maximize = state["task"]["maximize"]
         steps = [
@@ -257,7 +277,8 @@ class LLMResearcher:
             "previous_errors": state.get("errors", [])[-3:],
         }
         content = self._fit_prompt(payload, state)
-        messages = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": content}]
+        system = SYSTEM_PROMPT + _playbook(state["task"].get("task_type"))
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": content}]
         text = self._chat(messages)
         try:
             answer = Proposal.model_validate(extract_json(text))
@@ -348,6 +369,8 @@ class OfflineResearcher:
             if imbalance >= 3:
                 add("полные balanced-веса классов", {"extends_best": True, "class_weight": "balanced"})
         if best.get("family") == "linear":
+            add("линейная модель лидирует: Йео-Джонсон делает скошенные признаки ближе к нормальным",
+                {"extends_best": True, "family": "linear", "params": {"power": True}}, strong=True)
             for value in (0.1, 10.0):
                 key = "alpha" if task.task_type == "regression" else "C"
                 add(f"линейная модель лидирует: регуляризация {key}={value}",

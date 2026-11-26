@@ -605,6 +605,9 @@ class FeatureBuilder:
         num = num[: max(1, budget // 3)]
         agg = {c: "mean" for c in num}
         agg.update({c: "last" for c in cat[:5]})
+        # Вторая дата в строке ряда (end_timestamp у события): «идёт ли событие сейчас» = часы до конца > 0
+        other_dt = [c for c in work.columns if c != d_time and _is_dt(work[c])][:2]
+        agg.update({c: "last" for c in other_dt})
         work = work.groupby(tmp + [d_time], dropna=False).agg(agg).reset_index().sort_values(tmp + [d_time])
         # Шаг ряда: медиана разностей времени внутри сущности (обычно час). Окна — 3 и 24 шага.
         step = work.groupby(tmp)[d_time].diff().dropna() if tmp else work[d_time].diff().dropna()
@@ -625,6 +628,15 @@ class FeatureBuilder:
                 name_r = f"__roll{mult}_{c}"
                 work[name_r] = rolled[c].to_numpy()
                 roll_cols.append((name_r, f"{c}__mean{mult}"))
+        # Лаги на 1 и 3 шага (час назад, три часа назад) для главных показателей ряда
+        lag_src = num[:8]
+        if lag_src:
+            grouped = work.groupby(tmp, sort=False)[lag_src] if tmp else work[lag_src]
+            for k in (1, 3):
+                shifted = grouped.shift(k)
+                for c in lag_src:
+                    work[f"__lag{k}_{c}"] = shifted[c].to_numpy()
+                    roll_cols.append((f"__lag{k}_{c}", f"{c}__lag{k}"))
         work["__meas_time"] = work[d_time]
         left = pd.DataFrame({"__row": np.arange(len(self.full)), "__t": self.full[self.event_time]})
         for t, b in zip(tmp, base_keys):
@@ -651,7 +663,22 @@ class FeatureBuilder:
         for c in num + cat[:5]:
             put(c, f"{name}__{c}", f"{name}.{c}: последнее измерение не позже события (ключ {base_keys or 'время'})")
         for src, label in roll_cols:
-            put(src, f"{name}__{label}", f"{name}: скользящее среднее до события")
+            put(src, f"{name}__{label}", f"{name}: {'значение k шагов назад' if '__lag' in label else 'скользящее среднее'} до события")
+        # Отклонение текущего значения от среднего за сутки: линейной модели самой его не построить
+        for c in lag_src:
+            cur, base = f"{name}__{c}", f"{name}__{c}__mean24"
+            if cur in self.full.columns and base in self.full.columns:
+                dev = _safe_name(existing, name, f"{name}__{c}__dev24")
+                self.full[dev] = self.full[cur] - self.full[base]
+                existing.add(dev); added.append(dev); self.source[dev] = name
+                self.descriptions[dev] = f"{name}.{c}: отклонение от среднего за сутки"
+        for c in other_dt:
+            hrs = _safe_name(existing, name, f"{name}__hours_to_{c}")
+            values = np.full(len(self.full), np.nan)
+            values[rows] = ((merged[c] - merged["__t"]).dt.total_seconds() / 3600).to_numpy()
+            self.full[hrs] = values
+            existing.add(hrs); added.append(hrs); self.source[hrs] = name
+            self.descriptions[hrs] = f"часов от события до {name}.{c} (>0 — ещё не наступило, например событие ещё идёт)"
         age = (merged["__t"] - merged["__meas_time"]).dt.total_seconds() / 3600
         new = _safe_name(existing, name, f"{name}__hours_since_measure")
         values = np.full(len(self.full), np.nan)
@@ -706,6 +733,8 @@ class FeatureBuilder:
                     break
                 if self.source.get(a) == self.source.get(b):
                     continue
+                if a.split("__")[-1] == b.split("__")[-1]:
+                    continue  # одна и та же колонка разных таблиц (sensor_status) — не таргетинг, а дубль
                 va, vb = vocab[a], vocab[b]
                 if not va or not vb:
                     continue
