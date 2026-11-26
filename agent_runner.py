@@ -20,8 +20,11 @@ import pandas as pd
 from agent_diagnostics import diagnose
 from agent_features import apply_ops, apply_target_ops, find_entity_keys, split_target_ops
 from agent_llm import LLM, LLMError
+from agent_llm_report import write as write_llm_report
 from agent_metrics import better, score
-from agent_models import Model
+from agent_clean import summary as clean_summary
+from agent_knowledge import select as select_knowledge
+from agent_models import Model, valid_params
 from agent_researcher import LLMResearcher, OfflineResearcher, normalize_spec
 from agent_task import discover, profile
 from agent_validation import adversarial_check, choose_split
@@ -54,6 +57,8 @@ class Agent:
         self._dropped_constant: list[str] = []
         self._pending_drops: list[str] = []
         self.llm_seconds: list[float] = []
+        self.final_notes: list[str] = []  # почему финал именно такой — для llm_report.md
+        self.final_counts: dict[str, int] = {}
         self.fold_preds: dict[str, list] = {}  # exp_id -> предсказания на валидации каждого фолда (для ансамбля)
         # Куда писать ответ: по умолчанию рядом с task.md; в режиме БД — туда, где его ждёт платформа
         # (первый путь — основной, остальные — копии на случай другого соглашения о месте файла).
@@ -99,6 +104,7 @@ class Agent:
         cleaning = getattr(t, "cleaning", {})
         if cleaning.get("dropped_empty") or cleaning.get("renamed"):
             self.log(f"Колонки: удалены пустые {cleaning['dropped_empty']}, переименованы {cleaning['renamed']}")
+        self.log(f"Очистка значений: {clean_summary(cleaning.get('values', {}))}")
         self.profile = profile(t, self.train, self.test)
         self.split = choose_split(t, self.train, self.test, seed=self.seed, n_folds=self.n_folds)
         self.log(f"Валидация: {self.split['note']}")
@@ -236,21 +242,26 @@ class Agent:
         # на коротком бюджете не отдаём финалу больше трети времени: лишние seed просто не успеют
         return min(single * seeds * members, max(single, self.time_budget / 3)) + 15
 
-    def run_experiment(self, hypothesis: str, raw_spec: dict, source: str, base_spec: dict | None = None) -> dict:
+    def run_experiment(self, hypothesis: str, raw_spec: dict, source: str, base_spec: dict | None = None,
+                       proposal: dict | None = None, base: dict | None = None) -> dict:
         """base_spec — от чего считать extends_best (по умолчанию текущая лучшая модель)."""
         exp_id = f"exp_{len(self.history) + 1:03d}"
         record = {"id": exp_id, "source": source, "hypothesis": hypothesis, "status": "error"}
+        if proposal:
+            record["proposal"] = proposal  # {round, index}: какое предложение исследователя проверяем
+        if self.best:
+            record["best_before"] = {"id": self.best["id"], "score": round(self.best["score"], 6)}
         started = time.time()
         try:
-            base = base_spec if base_spec is not None else (self.best["spec"] if self.best else None)
-            spec = normalize_spec(raw_spec, self.task, base)
+            from_spec = base_spec if base_spec is not None else (self.best["spec"] if self.best else None)
+            spec = normalize_spec(raw_spec, self.task, from_spec)
             record["spec"] = spec
             key = json.dumps(spec, sort_keys=True)
             if key in self.seen_specs:
                 raise ValueError("такая спецификация уже проверялась")
             self.seen_specs.add(key)
             feats, cats, target_ops = self._plain_features(spec)
-            record["applied"] = self._applied(spec, base, feats)
+            record["applied"] = self._applied(spec, from_spec, feats)
             fingerprint = self._fingerprint(spec, feats, cats, target_ops)
             if fingerprint in self.seen_inputs:
                 raise ValueError(f"такая спецификация уже проверялась по сути: фактические входы и параметры "
@@ -280,6 +291,11 @@ class Agent:
             noise = improved and previous is not None and not self._beats_noise(fold_scores, self.best["fold_scores"])
             if noise:
                 improved = False
+            if base is not None:  # результат относительно модели, для которой писалась гипотеза
+                record["vs_base"] = {"id": base["id"], "score": round(base["score"], 6),
+                                     "delta": round(value - base["score"], 6),
+                                     "confirmed": bool(better(value, base["score"], self.task.maximize)
+                                                       and self._beats_noise(fold_scores, base["fold_scores"]))}
             best_iteration = int(np.mean(iterations)) if iterations else None
             record.update(score=round(value, 6), fold_scores=[round(v, 6) for v in fold_scores],
                           best_iteration=best_iteration,
@@ -326,7 +342,8 @@ class Agent:
                                "fit_rows": len(self.split["fit_idx"]), "valid_rows": len(self.split["valid_idx"]),
                                "how_to_read": "score — среднее по фолдам; fold_scores показывают шум: разница между "
                                               "экспериментами меньше разброса фолдов может быть случайной"},
-                "shift": self.shift, "history": history, "best": best, "errors": self.errors,
+                "shift": self._shift_for_llm(), "allowed_params": self._allowed_params(),
+                "knowledge": select_knowledge(self.task.summary(), self.profile, self.split["kind"]), "history": history, "best": best, "errors": self.errors,
                 "seen_specs": self.seen_specs,
                 "budget": {"remaining_seconds": round(self.remaining), "typical_experiment_seconds": round(self._avg_experiment_seconds()),
                            "max_experiments": max_experiments}}
@@ -439,7 +456,9 @@ class Agent:
         if self.te_candidates:
             out.append("Кандидаты для target_encode (столбец: однородность таргета внутри значения, покрытие test): "
                        + ", ".join(f"{d['col']} ({d['purity']}, {d['test_coverage']:.0%})" for d in self.te_candidates))
-        if self.shift.get("auc"):
+        if self.shift.get("auc") and self.shift["auc"] < 0.55:
+            out.append(f"Adversarial AUC train vs test = {self.shift['auc']}: сдвига между train и test нет.")
+        elif self.shift.get("auc"):
             top = [d["feature"] for d in self.shift.get("top_shifted_features", [])[:5]]
             out.append(f"Adversarial AUC train vs test = {self.shift['auc']} ({self.shift.get('verdict')}); сильнее всего сдвинуты {top}.")
         if self.best:
@@ -447,6 +466,52 @@ class Agent:
             out.append(f"В лучшей модели {self.best['id']} уже применено: family={self.best['spec']['family']}, "
                        f"features={applied}; extends_best=true сохраняет всё это.")
         return out
+
+    def _shift_for_llm(self) -> dict:
+        """При AUC около 0.5 «топ сдвинутых признаков» — шум, а LLM строила на нём гипотезы (10 из 45 в тесте)."""
+        if not self.shift.get("auc") or self.shift["auc"] >= 0.55:
+            return self.shift
+        return {"auc": self.shift["auc"], "verdict": self.shift.get("verdict"),
+                "note": "AUC < 0.55: train и test неразличимы, сдвига признаков нет"}
+
+    def _allowed_params(self) -> dict:
+        """Имена параметров семейства лучшей модели: LLM путала их (l2_leaf_weight, feature_fraction у CatBoost)."""
+        family = self.best["spec"]["family"] if self.best else "lightgbm"
+        try:
+            names = sorted(valid_params(family))
+        except Exception:
+            return {}
+        if family == "lightgbm":  # у LightGBM сотни алиасов — показываем основные имена
+            import inspect
+
+            import lightgbm as lgb
+
+            names = sorted(set(inspect.signature(lgb.LGBMModel.__init__).parameters) - {"self", "kwargs"})
+        return {family: [n for n in names if n not in {"self", "kwargs"}]}
+
+    def _fast_base(self, seen: dict | None, raw_spec: dict) -> dict | None:
+        """Если лидер медленный (CatBoost — минуты на опыт), гипотезу о признаках/весах сначала проверяем на лучшей
+        LightGBM: в тесте 64 из 78 опытов были CatBoost по 1–4 мин. Подтвердилась — переносится на лидера."""
+        if not seen or not raw_spec.get("extends_best") or {"family", "params", "early_stopping_rounds"} & set(raw_spec):
+            return None
+        if seen["spec"].get("family") == "lightgbm":
+            return None
+        by_id = {h["id"]: h for h in self.history}
+        fast = [h for h in self.history if h.get("status") == "ok" and h.get("spec", {}).get("family") == "lightgbm"
+                and h.get("fold_scores")]
+        if not fast:
+            return None
+        sign = 1 if self.task.maximize else -1
+        candidate = max(fast, key=lambda h: sign * h["score"])
+        slow = by_id.get(seen["id"], {}).get("seconds", 0)
+        return candidate if slow > 5 * max(candidate.get("seconds", 0), 1.0) else None
+
+    def _llm_ahead_of_pace(self) -> bool:
+        """Доля потраченных рублей обгоняет долю прошедшего времени больше чем на AGENT_LLM_PACE_SLACK."""
+        if self.llm is None or os.getenv("AGENT_LLM_PACE", "1") == "0" or self.llm.max_cost <= 0:
+            return False
+        slack = float(os.getenv("AGENT_LLM_PACE_SLACK", 0.15))
+        return self.llm.cost / self.llm.max_cost > self.elapsed / self.time_budget + slack
 
     def _can_start_experiment(self) -> bool:
         return self.remaining > self._refit_estimate() + self._avg_experiment_seconds() * 1.1 + 10
@@ -460,29 +525,49 @@ class Agent:
             if other != family:  # бейзлайн упал на этих данных — другое семейство может справиться
                 first = self.run_experiment(f"бейзлайн {family} упал: пробуем {other}", {"family": other}, "host")
         self._strong_phase(first)
-        llm_failures = 0
+        llm_failures = 0  # подряд: разовые сбои за два часа не должны выключать LLM до конца
+        llm_retry_at = None
         rounds = 0
         while self._can_start_experiment():
             rounds += 1
+            if llm_retry_at is not None and self.elapsed >= llm_retry_at and self.llm.available:
+                self.researcher, llm_retry_at = llm_researcher, None
+                llm_failures = 2  # одна проба: новый сбой — снова пауза
+                self.log("Пауза после сбоев закончилась — снова спрашиваем LLM")
             fit = int((self.remaining - self._refit_estimate()) // max(self._avg_experiment_seconds(), 1))
             per_round = self.per_round
             if self.llm is not None and self.llm_seconds:
                 # Ответ LLM дорогой, эксперимент дешёвый — проверяем за раунд больше гипотез.
                 per_round = int(np.clip(np.median(self.llm_seconds) / max(self._avg_experiment_seconds(), 1), self.per_round, 4))
             state = self._state(max(1, min(per_round, fit)))
-            researcher = self.researcher
+            researcher = asked = self.researcher
+            llm_error, slots_round, paced = None, rounds, None
+            if researcher is not self.fallback and self._llm_ahead_of_pace():
+                # Рубли тратятся быстрее времени: на быстрых данных лимит кончался на 11-й минуте из 40.
+                # Раунд отдаём плейбуку; если у него идей нет — всё же спрашиваем LLM, простаивать хуже.
+                paced = self.fallback.propose(state)
+                if paced["experiments"]:
+                    self.log(f"Темп расходов LLM: {self.llm.cost:.1f} ₽ из {self.llm.max_cost:.0f} за "
+                             f"{self.elapsed / self.time_budget:.0%} времени — раунд делает offline-плейбук")
+                    researcher = asked = self.fallback
             try:
-                proposal = self._ask(researcher, state)
+                proposal = paced if researcher is self.fallback and paced else self._ask(researcher, state)
             except (LLMError, ValueError) as exc:
                 llm_failures += 1
+                llm_error = str(exc)[:500]
                 self.errors.append(f"researcher: {exc}")
                 self.log(f"Исследователь {researcher.name} не ответил ({exc}); раунд делает offline-плейбук")
-                if llm_failures >= 3:
+                if llm_failures >= 3 and asked is not self.fallback:
+                    llm_researcher, llm_retry_at = asked, self.elapsed + float(os.getenv("AGENT_LLM_PAUSE", 300))
                     self.researcher = self.fallback
+                    self.log("Три сбоя LLM подряд — пауза, работает offline-плейбук")
                 proposal = self.fallback.propose(state)
                 researcher = self.fallback
+            if llm_error is None and asked is not self.fallback:
+                llm_failures = 0
             self.journal({"round": rounds, "researcher": researcher.name, "analysis": proposal["analysis"],
-                          "experiments": proposal["experiments"]})
+                          "experiments": proposal["experiments"], "stop": bool(proposal.get("stop")),
+                          "llm_calls": list(getattr(asked, "round_calls", [])), "llm_error": llm_error})
             if proposal["analysis"]:
                 self.log(f"Анализ ({researcher.name}): {proposal['analysis'][:400]}")
             if not proposal["experiments"] and researcher is not self.fallback:
@@ -492,18 +577,37 @@ class Agent:
                     self.researcher = self.fallback
                 proposal = self.fallback.propose(state)
                 researcher = self.fallback
+                slots_round = None  # это ход плейбука, а не предложение из записанного раунда
             if not proposal["experiments"] and self.researcher is not self.fallback:
                 # Плейбук пуст, но LLM ещё в строю (сбой был разовым) — спрашиваем её снова в следующем раунде.
                 continue
             if not proposal["experiments"]:
                 self.log("Идеи закончились — переходим к финальной модели")
                 break
-            for exp in proposal["experiments"][:state["budget"]["max_experiments"]]:
+            total, allowed = len(proposal["experiments"]), state["budget"]["max_experiments"]
+            skipped = [{"index": i, "reason": f"лимит раунда: {allowed} эксп."} for i in range(allowed, total)]
+            for i, exp in enumerate(proposal["experiments"][:allowed]):
                 if not self._can_start_experiment():
+                    skipped += [{"index": j, "reason": "не хватило времени до резерва финала"}
+                                for j in range(i, min(allowed, total))]
                     break
-                record = self.run_experiment(str(exp.get("hypothesis", ""))[:500], exp.get("spec") or {}, researcher.name)
+                hypothesis, raw_spec = str(exp.get("hypothesis", ""))[:500], exp.get("spec") or {}
+                # Гипотеза LLM проверяется на модели, которую LLM видела: пока она думала, плейбук мог сменить лучшую.
+                seen = state["best"] if researcher is not self.fallback else None
+                seen = self._fast_base(seen, raw_spec) or seen
+                moved = bool(seen and self.best and self.best["id"] != seen["id"])
+                record = self.run_experiment(hypothesis, raw_spec, researcher.name,
+                                             base_spec=seen["spec"] if moved else None,
+                                             proposal={"round": slots_round, "index": i} if slots_round else None,
+                                             base=seen if moved else None)
+                if moved and raw_spec.get("extends_best") and record.get("vs_base", {}).get("confirmed") \
+                        and self.best["id"] not in (record["id"], seen["id"]) and self._can_start_experiment():
+                    self.run_experiment(f"перенос подтверждённой гипотезы на новую лучшую: {hypothesis}"[:500],
+                                        raw_spec, researcher.name)
                 if "уже проверялась" in record.get("error", "") and researcher is not self.fallback:
                     self._playbook_move("повтор от LLM заменён ходом плейбука")
+            if skipped and slots_round:
+                self.journal({"round": slots_round, "skipped": skipped})
 
     # ---------- финал ----------
     # ---------- финал ----------
@@ -557,12 +661,15 @@ class Agent:
         single = self._blend_scores([self.best["id"]])
         blend = self._blend_scores(chosen)
         if len(set(chosen)) < 2 or (gains and np.mean(gains) <= 0):
-            self.log(f"Ансамбль не обобщается: выигрыш на невиденных фолдах {[round(g, 5) for g in gains]} — берём одну модель")
+            self.final_notes.append("Ансамбль не обобщается: выигрыш на невиденных фолдах "
+                                    f"{[round(g, 5) for g in gains]} — берём одну модель")
+            self.log(self.final_notes[-1])
             return [self.best["id"]]
         self.ensemble_scores = {"single": single, "ensemble": blend, "cross_fold_gains": gains}
-        self.log(f"Ансамбль: {dict(pd.Series(chosen).value_counts())} — {self.task.metric} "
-                 f"{np.mean(single):.5f} → {np.mean(blend):.5f} (по фолдам {[round(v, 5) for v in blend]}); "
-                 f"выигрыш на невиденных фолдах {[round(g, 5) for g in gains]}")
+        self.final_notes.append(f"Ансамбль: {dict(pd.Series(chosen).value_counts())} — {self.task.metric} "
+                                f"{np.mean(single):.5f} → {np.mean(blend):.5f} (по фолдам {[round(v, 5) for v in blend]}); "
+                                f"выигрыш на невиденных фолдах {[round(g, 5) for g in gains]}")
+        self.log(self.final_notes[-1])
         return chosen
 
     @staticmethod
@@ -629,10 +736,13 @@ class Agent:
         try:
             members = self.select_ensemble()
         except Exception as exc:
-            self.log(f"Отбор ансамбля не удался ({exc}); берём одну модель")
+            self.final_notes.append(f"Отбор ансамбля не удался ({exc}); берём одну модель")
+            self.log(self.final_notes[-1])
             members = [self.best["id"]]
         counts = pd.Series(members).value_counts()
-        order = list(counts.index)  # самые весомые — первыми
+        # Самые весомые — первыми; при равенстве — лучшая одиночная: на коротком бюджете она терялась из финала.
+        order = sorted(counts.index, key=lambda m: (-counts[m], m != self.best["id"]))
+        self.final_counts = {str(k): int(v) for k, v in counts.items()}
         try:
             self.threshold = self._binary_threshold(list(members))
         except Exception as exc:
@@ -663,7 +773,11 @@ class Agent:
             blend = np.average(np.stack(preds), axis=0, weights=weights)
             seeds_used = {m: len(per_member[m]) for m in done}
             self.write_submission(blend, note=f"final ({seeds_used} seed, весь train)")
+            if self.threshold is not None:
+                self.final_notes.append(f"Порог положительного класса: {self.threshold:.5f}")
+            self.final_notes.append(f"Дообучено на всём train, seed на модель: {seeds_used}")
         else:
+            self.final_notes.append("Финальное дообучение не удалось; остаётся safety-submission")
             self.log("Финальное дообучение не удалось; остаётся safety-submission")
         order = done
         self.final_members = order
@@ -735,11 +849,17 @@ class Agent:
         report = {"task": self.task.summary(), "validation": self.split["note"], "shift": self.shift,
                   "final_members": getattr(self, "final_members", None),
                   "ensemble_scores": getattr(self, "ensemble_scores", None),
+                  "final_notes": self.final_notes, "final_counts": self.final_counts,
                   "best": {k: v for k, v in (self.best or {}).items() if k != "diagnostics"},
                   "experiments": len(self.history), "elapsed_seconds": round(self.elapsed, 1),
                   "llm": {"model": self.llm.model, "calls": self.llm.calls, "tokens": self.llm.used_tokens,
                           "cost_rub": round(self.llm.cost, 2)} if self.llm else None,
                   "submission": str(self.submission_path), "run_dir": str(self.run_dir)}
         (self.run_dir / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+        if self.llm:
+            try:  # submission уже записан: сбой отчёта ничего не портит
+                self.log(f"Отчёт о решениях LLM: {write_llm_report(self.run_dir)}")
+            except Exception as exc:
+                self.log(f"Отчёт о решениях LLM не собран: {exc}")
         self.log(f"Готово за {self.elapsed:.0f}s: лучший {report['best'].get('id')} = {report['best'].get('score')}")
         return report

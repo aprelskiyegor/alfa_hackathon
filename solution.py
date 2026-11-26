@@ -22,6 +22,7 @@ import json  # noqa: E402
 import os  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
+import threading  # noqa: E402
 import traceback  # noqa: E402
 from pathlib import Path  # noqa: E402
 
@@ -80,6 +81,21 @@ def _submission_paths(task_path: Path | None) -> list[Path]:
     return unique
 
 
+def _hard_deadline(at_seconds: float, outputs: list[Path]) -> None:
+    """Страховка от зависания (долгий fit, SQL): за AGENT_HARD_MARGIN до лимита процесс завершается сам.
+    Ответ к этому моменту уже на диске — запись атомарная (os.replace), файл либо прежний, либо новый.
+    Таймер-поток, а не SIGALRM: os._exit срабатывает и пока главный поток внутри C-кода бустинга."""
+    def stop():
+        done = any(p.is_file() and p.stat().st_size > 0 for p in outputs)
+        print(f"Жёсткий лимит {at_seconds:.0f} с от старта: выход, submission {'есть' if done else 'НЕТ'}",
+              file=sys.stderr, flush=True)
+        os._exit(0 if done else 1)
+
+    timer = threading.Timer(max(1.0, at_seconds - (time.time() - PROCESS_START)), stop)
+    timer.daemon = True
+    timer.start()
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="AutoResearch-агент для табличных задач (CSV или PostgreSQL)")
     parser.add_argument("task_path", nargs="?", default=None, help="task.md / описание задачи (необязательно)")
@@ -111,6 +127,7 @@ def main(argv=None) -> int:
         md = sorted(task_path.glob("*.md"))
         task_path = md[0] if md else None
     outputs = _submission_paths(task_path)
+    _hard_deadline(limit - float(os.getenv("AGENT_HARD_MARGIN", 60)), outputs)
 
     if _has_csv(task_path):
         agent_task = task_path

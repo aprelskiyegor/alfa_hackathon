@@ -379,7 +379,10 @@ class Model:
         self.model = est
         self.best_iteration = None
         coef = np.abs(est[-1].coef_).reshape(-1, Xn.shape[1]).mean(axis=0)
-        self.importance = {f"lin_{i}": float(v) for i, v in enumerate(coef)}
+        # Важность — по исходным столбцам (сумма по их индикаторам): по lin_0…lin_20 LLM не понимала, о чём речь.
+        self.importance = {}
+        for c, v in zip(self._lin_names, coef):
+            self.importance[c] = self.importance.get(c, 0.0) + float(v)
 
     def _codes(self, X):
         out = X.copy()
@@ -402,6 +405,7 @@ class Model:
             self._lin_dummies = {c: X[c].astype(str).value_counts().index[:30].tolist() for c in self.cats}
         A = A.fillna(self._lin_median).fillna(0.0)
         parts = [A.to_numpy(), X[num].isna().to_numpy().astype(float)]
+        self._lin_names = num + num + [c for c in self.cats for _ in self._lin_dummies[c]]
         for c in self.cats:
             vals = X[c].astype(str)
             parts.append(np.stack([(vals == v).to_numpy() for v in self._lin_dummies[c]], axis=1).astype(float)
