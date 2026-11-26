@@ -85,7 +85,8 @@ def _canonical_params(family: str, params: dict, task) -> dict:
 
     defaults = dict(DEFAULTS.get(family, {}))
     if family == "linear":  # alpha — только регрессия, C — только классификация
-        params = {k: v for k, v in params.items() if k == ("alpha" if task.task_type == "regression" else "C")}
+        keep = {"alpha", "penalty", "power", "l1_alpha"} if task.task_type == "regression" else {"C", "power"}
+        params = {k: v for k, v in params.items() if k in keep}
     implicit = {"catboost": {"l2_leaf_reg": 3, "random_strength": 1}, "lightgbm": {"min_child_weight": 1e-3},
                 "xgboost": {"reg_lambda": 1.0, "gamma": 0.0}}.get(family, {})
     out = {}
@@ -372,7 +373,7 @@ class OfflineResearcher:
             if task.task_type == "regression" and prof.get("train_rows", 0) * max(prof.get("n_features", 100), 1) < 5e7:
                 for r in (0.003, 0.001, 0.01):
                     add(f"линейная модель лидирует: L1 (Lasso, alpha={r}·std) отберёт нужные из коллинеарных признаков",
-                        {"extends_best": True, "family": "linear", "params": {"penalty": "l1", "alpha": r}},
+                        {"extends_best": True, "family": "linear", "params": {"penalty": "l1", "l1_alpha": r}},
                         strong=r == 0.003)
             add("линейная модель лидирует: Йео-Джонсон делает скошенные признаки ближе к нормальным",
                 {"extends_best": True, "family": "linear", "params": {"power": True}}, strong=True)

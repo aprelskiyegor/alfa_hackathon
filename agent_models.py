@@ -359,7 +359,7 @@ class Model:
                 # std таргета, чтобы масштаб не зависел от задачи (по ревью: −3% MAE против Ridge в задаче 2)
                 from sklearn.linear_model import Lasso
 
-                r = float(self.params.get("alpha", 0.003))
+                r = float(self.params.get("l1_alpha", 0.003))
                 est = make_pipeline(scaler, Lasso(alpha=r * float(np.std(y[tr])) or 1e-3, max_iter=3000, tol=1e-3,
                                                   selection="random", random_state=self.seed))
             else:
@@ -469,7 +469,7 @@ def valid_params(family: str) -> set[str]:
 
         names |= set(inspect.signature(ExtraTreesRegressor.__init__).parameters)
     elif family == "linear":
-        names |= {"alpha", "C", "power", "penalty"}
+        names |= {"alpha", "C", "power", "penalty", "l1_alpha"}
     names -= {"self", "kwargs"}
     _VALID_PARAMS[family] = names
     return names

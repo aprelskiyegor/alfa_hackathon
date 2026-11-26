@@ -606,7 +606,8 @@ class FeatureBuilder:
         agg = {c: "mean" for c in num}
         agg.update({c: "last" for c in cat[:5]})
         # Вторая дата в строке ряда (end_timestamp у события): «идёт ли событие сейчас» = часы до конца > 0
-        other_dt = [c for c in work.columns if c != d_time and _is_dt(work[c])][:2]
+        other_dt = [c for c in work.columns if c != d_time and _is_dt(work[c])
+                    and (work[c] >= work[d_time]).mean() >= 0.95][:1]  # дата окончания интервала, а не created_at
         agg.update({c: "last" for c in other_dt})
         work = work.groupby(tmp + [d_time], dropna=False).agg(agg).reset_index().sort_values(tmp + [d_time])
         # Датчик молчал (Communication-Loss) — протягиваем последнее известное значение не дальше 24 шагов:
