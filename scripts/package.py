@@ -12,8 +12,7 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-FILES = ["solution.py", "requirements.txt", *sorted(p.name for p in ROOT.glob("agent_*.py")),
-         *sorted(p.name for p in ROOT.glob("playbook_*.md"))]
+FILES = ["solution.py", "requirements.txt", *sorted(p.name for p in ROOT.glob("agent_*.py"))]
 
 
 def main() -> Path:

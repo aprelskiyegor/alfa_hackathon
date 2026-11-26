@@ -103,16 +103,13 @@ _PLAYBOOK_CACHE: dict = {}
 
 
 def _playbook(task_type: str | None) -> str:
-    """Плейбуки playbook_common.md + playbook_<тип>.md лежат рядом с модулем (корень ZIP, без подпапок):
+    """Плейбуки из agent_playbooks.py (общий + под тип задачи):
     набор приёмов предобработки под тип задачи — LLM выбирает из них гипотезы вместо перебора гиперпараметров."""
     key = task_type or "common"
     if key not in _PLAYBOOK_CACHE:
-        here = Path(__file__).resolve().parent
-        parts = []
-        for name in ("playbook_common.md", f"playbook_{task_type}.md"):
-            path = here / name
-            if path.is_file():
-                parts.append(path.read_text(encoding="utf-8"))
+        from agent_playbooks import PLAYBOOKS
+
+        parts = [PLAYBOOKS[k] for k in ("common", task_type) if k in PLAYBOOKS]
         limit = int(os.getenv("AGENT_PLAYBOOK_CHARS", 7000))
         _PLAYBOOK_CACHE[key] = ("\n\n# Плейбук приёмов под эту задачу\n" + "\n\n".join(parts))[:limit] if parts else ""
     return _PLAYBOOK_CACHE[key]
