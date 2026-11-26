@@ -11,6 +11,7 @@ import copy
 import difflib
 import json
 import os
+from pathlib import Path
 import time
 
 import numpy as np
@@ -84,7 +85,8 @@ def _canonical_params(family: str, params: dict, task) -> dict:
 
     defaults = dict(DEFAULTS.get(family, {}))
     if family == "linear":  # alpha — только регрессия, C — только классификация
-        params = {k: v for k, v in params.items() if k == ("alpha" if task.task_type == "regression" else "C")}
+        keep = {"alpha", "penalty", "power", "l1_alpha"} if task.task_type == "regression" else {"C", "power"}
+        params = {k: v for k, v in params.items() if k in keep}
     implicit = {"catboost": {"l2_leaf_reg": 3, "random_strength": 1}, "lightgbm": {"min_child_weight": 1e-3},
                 "xgboost": {"reg_lambda": 1.0, "gamma": 0.0}}.get(family, {})
     out = {}
@@ -95,6 +97,21 @@ def _canonical_params(family: str, params: dict, task) -> dict:
         if not same:
             out[k] = v
     return out
+
+
+_PLAYBOOK_CACHE: dict = {}
+
+
+def _playbook(task_type: str | None) -> str:
+    """Плейбуки (agent_playbooks.PLAYBOOKS: общий + под тип задачи): набор приёмов предобработки —
+    LLM выбирает из них гипотезы вместо перебора гиперпараметров."""
+    key = task_type or "common"
+    if key not in _PLAYBOOK_CACHE:
+        from agent_playbooks import PLAYBOOKS
+        parts = [PLAYBOOKS[n] for n in dict.fromkeys(("common", task_type)) if n in PLAYBOOKS]
+        limit = int(os.getenv("AGENT_PLAYBOOK_CHARS", 7000))
+        _PLAYBOOK_CACHE[key] = ("\n\n# Плейбук приёмов под эту задачу\n" + "\n\n".join(parts))[:limit] if parts else ""
+    return _PLAYBOOK_CACHE[key]
 
 
 SYSTEM_PROMPT = """Ты — ведущий ML-исследователь в автономном агенте для табличных задач.
@@ -238,7 +255,7 @@ class LLMResearcher:
     def _fit_prompt(payload: dict, state: dict) -> str:
         """Промпт должен влезать в контекст (у Ollama 16k токенов, ~0.33 токена на символ).
         Урезаем по очереди: историю, детали диагностики, описание задачи, профиль."""
-        limit = int(os.getenv("AGENT_PROMPT_CHARS", 36000)) - len(SYSTEM_PROMPT)
+        limit = int(os.getenv("AGENT_PROMPT_CHARS", 36000)) - len(SYSTEM_PROMPT) - len(_playbook(state["task"].get("task_type")))
         dump = lambda: json.dumps(payload, ensure_ascii=False, default=str, separators=(",", ":"))  # noqa: E731
         maximize = state["task"]["maximize"]
         steps = [
@@ -274,7 +291,8 @@ class LLMResearcher:
             "previous_errors": state.get("errors", [])[-3:],
         }
         content = self._fit_prompt(payload, state)
-        messages = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": content}]
+        system = SYSTEM_PROMPT + _playbook(state["task"].get("task_type"))
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": content}]
         text = self._chat(messages)
         try:
             answer = Proposal.model_validate(extract_json(text))
@@ -365,6 +383,13 @@ class OfflineResearcher:
             if imbalance >= 3:
                 add("полные balanced-веса классов", {"extends_best": True, "class_weight": "balanced"})
         if best.get("family") == "linear":
+            if task.task_type == "regression" and prof.get("train_rows", 0) * max(prof.get("n_features", 100), 1) < 5e7:
+                for r in (0.003, 0.001, 0.01):
+                    add(f"линейная модель лидирует: L1 (Lasso, alpha={r}·std) отберёт нужные из коллинеарных признаков",
+                        {"extends_best": True, "family": "linear", "params": {"penalty": "l1", "l1_alpha": r}},
+                        strong=r == 0.003)
+            add("линейная модель лидирует: Йео-Джонсон делает скошенные признаки ближе к нормальным",
+                {"extends_best": True, "family": "linear", "params": {"power": True}}, strong=True)
             for value in (0.1, 10.0):
                 key = "alpha" if task.task_type == "regression" else "C"
                 add(f"линейная модель лидирует: регуляризация {key}={value}",

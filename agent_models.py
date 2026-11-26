@@ -107,6 +107,9 @@ class Model:
         self.offset = spec.get("offset", "none") if regression else "none"
         if self.transform == "gamma" and self.family != "lightgbm":
             raise ValueError("target_transform=gamma поддерживается только для family=lightgbm")
+        # Метрика MAE: по умолчанию учим медиану (L1), а не среднее (L2) — оптимум MAE это медиана.
+        # Явно заданный в params objective/loss (LLM, тюнинг) не перетирается.
+        self.l1 = regression and getattr(task, "metric", None) in {"mae", "medae", "wape"} and self.transform != "gamma"
         self._init = None
 
     # --- таргет ---
@@ -215,6 +218,9 @@ class Model:
             if self.transform == "gamma":
                 params["objective"] = "gamma"
                 params["metric"] = "l2"  # early stopping по квадратичной ошибке — как у метрики задачи
+            elif self.l1:
+                params.setdefault("objective", "l1")
+                params.setdefault("metric", "l1")
             est = lgb.LGBMRegressor(**params)
 
         def stop_on_time(env):
@@ -247,7 +253,7 @@ class Model:
             params.setdefault("loss_function", "MultiClass" if self.n_classes > 2 else "Logloss")
             est = CatBoostClassifier(**params)
         else:
-            params.setdefault("loss_function", "RMSE")
+            params.setdefault("loss_function", "MAE" if self.l1 else "RMSE")
             est = CatBoostRegressor(**params)
 
         class _Stop:
@@ -282,6 +288,9 @@ class Model:
             params["n_estimators"] = n_estimators
         if es is not None:
             params["early_stopping_rounds"] = self.patience
+        if self.l1:
+            params.setdefault("objective", "reg:absoluteerror")
+            params.setdefault("eval_metric", "mae")
         est = xgb.XGBClassifier(**params) if self.task.task_type == "classification" else xgb.XGBRegressor(**params)
         kw = {"sample_weight": w_tr, "verbose": False}
         if es is not None:
@@ -305,8 +314,21 @@ class Model:
         else:
             params.update(early_stopping=True, validation_fraction=0.1, n_iter_no_change=max(10, self.patience // 5))
         params["categorical_features"] = self._hgb_mask if any(self._hgb_mask) else None
+        if self.l1:
+            params.setdefault("loss", "absolute_error")
+        # У HGB нет колбэка времени: учим порциями (warm_start) и останавливаемся по бюджету опыта — иначе на
+        # больших данных с L1-loss один опыт шёл 856 с (ревью) и мог вывести весь прогон за 2 часа.
+        total = int(params.pop("max_iter", 100))
+        params["warm_start"] = True
         est = (HistGradientBoostingClassifier if self.task.task_type == "classification" else HistGradientBoostingRegressor)(**params)
-        est.fit(Xn.iloc[tr].to_numpy(float), y[tr], sample_weight=w_tr)
+        Xtr = Xn.iloc[tr].to_numpy(float)
+        done = 0
+        while done < total:
+            done = min(total, done + max(25, total // 8))
+            est.set_params(max_iter=done)
+            est.fit(Xtr, y[tr], sample_weight=w_tr)
+            if est.n_iter_ < done or budget.expired:  # ранняя остановка сработала или кончилось время опыта
+                break
         self.model = est
         self.best_iteration = int(est.n_iter_)
         self.importance = {}  # у HGB нет встроенной важности; permutation importance — дорого
@@ -330,11 +352,29 @@ class Model:
         from sklearn.preprocessing import StandardScaler
 
         Xn = self._linear_matrix(X, fit=True)
+        # power=True: Йео-Джонсон делает скошенные признаки ближе к нормальным — линейной модели это важно
+        # (деревьям — нет, они смотрят только на порядок значений).
+        if self.params.get("power"):
+            from sklearn.preprocessing import PowerTransformer
+
+            scaler = PowerTransformer(method="yeo-johnson", standardize=True)
+            Xn = np.clip(np.nan_to_num(Xn, nan=0.0), -1e6, 1e6)
+        else:
+            scaler = StandardScaler()
         if self.task.task_type == "classification":
-            est = make_pipeline(StandardScaler(), LogisticRegression(C=self.params.get("C", 1.0), max_iter=500))
+            est = make_pipeline(scaler, LogisticRegression(C=self.params.get("C", 1.0), max_iter=500))
             est.fit(Xn[tr], y[tr], logisticregression__sample_weight=w_tr)
         else:
-            est = make_pipeline(StandardScaler(), Ridge(alpha=self.params.get("alpha", 1.0)))
+            if self.params.get("penalty") == "l1":
+                # L1 отбирает признаки среди сотен коллинеарных (mean3/mean24/lag/dev); alpha задаётся в долях
+                # std таргета, чтобы масштаб не зависел от задачи (по ревью: −3% MAE против Ridge в задаче 2)
+                from sklearn.linear_model import Lasso
+
+                r = float(self.params.get("l1_alpha", 0.003))
+                est = make_pipeline(scaler, Lasso(alpha=r * float(np.std(y[tr])) or 1e-3, max_iter=3000, tol=1e-3,
+                                                  selection="random", random_state=self.seed))
+            else:
+                est = make_pipeline(scaler, Ridge(alpha=self.params.get("alpha", 1.0)))
             est.fit(Xn[tr], y[tr])
         self.model = est
         self.best_iteration = None
@@ -444,7 +484,7 @@ def valid_params(family: str) -> set[str]:
 
         names |= set(inspect.signature(ExtraTreesRegressor.__init__).parameters)
     elif family == "linear":
-        names |= {"alpha", "C"}
+        names |= {"alpha", "C", "power", "penalty", "l1_alpha"}
     names -= {"self", "kwargs"}
     _VALID_PARAMS[family] = names
     return names

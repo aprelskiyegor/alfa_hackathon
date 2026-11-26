@@ -43,7 +43,11 @@ class LLM:
             self.extra_body = json.loads(os.getenv("AGENT_EXTRA_BODY", default_body))
         except json.JSONDecodeError:
             self.extra_body = {}
-        self.max_cost = float(os.getenv("AGENT_MAX_COST", 60))  # ₽ на запуск: дневной бюджет 600 ₽ общий на команду
+        # ₽ на один запуск (одну задачу). Дневной лимит команды 200 ₽ на все запуски: отправка = 2 задачи,
+        # 3 отправки в день -> 6 запусков x 25 ₽ = 150 ₽, ~50 ₽ остаётся на разработку. По замерам Олега вызов
+        # стоит ~0.2 ₽ (промпт ~5k токенов, reasoning выключен) — 25 ₽ хватает на ~100 ответов за 2 часа.
+        # При исчерпании агент не падает: после 3 отказов LLM раунды делает offline-плейбук.
+        self.max_cost = float(os.getenv("AGENT_MAX_COST", 25))
         self.cost = 0.0
         # Схема ответа: у Ollama работает, а шлюз организаторов с ней терял features/extends_best и портил ключи
         # (0 из 3 целых ответов с рассуждениями, 1 из 3 без них; без схемы — 3 из 3). JSON проверяет pydantic.

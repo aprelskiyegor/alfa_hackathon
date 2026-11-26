@@ -1,23 +1,32 @@
-# alfa_hackathon — AutoResearch-агент (ветка oleg_branch)
+# alfa_hackathon — AutoResearch-агент 
 
 Агент сам решает табличную ML-задачу по `task.md`: понимает задачу, строит честную валидацию,
 обучает сильный бейзлайн, а затем в цикле **диагностика → гипотеза → эксперимент → сравнение**
 улучшает модель и пишет `submission.csv` рядом с `task.md`.
 
-## Запуск
+## Запуск (финал)
 
 ```bash
-# с LLM (переменные как в baseline.py)
-export OPENAI_API_KEY=... OPENAI_MODEL=... OPENAI_BASE_URL=...
-python solution.py path/to/task.md
+# платформа: данные в PostgreSQL, реквизиты в PGHOST/PGPORT/PGUSER/PGPASSWORD/PGDATABASE
+export OPENAI_API_KEY=... OPENAI_MODEL=... OPENAI_BASE_URL=...   # как в baseline.py
+python solution.py [task.md]
 
-# без LLM — эвристический плейбук (для разработки)
+# CSV рядом с task.md (train*.csv, test*.csv) — тот же агент без БД
 python solution.py path/to/task.md --offline --time-budget 300
 ```
 
-Бюджет времени: `--time-budget` или `AGENT_TIME_BUDGET`, по умолчанию **600 с** (быстрый режим
-разработки; лимит платформы — 10800 с). Журнал запуска: `agent_runs/<время>/` рядом с `task.md`
-(`agent.log`, `experiments.jsonl`, `context.json`, `report.json`).
+Время: лимит платформы 2 часа на задачу (`AGENT_TIME_LIMIT=7200`). Бюджет агента считается от старта процесса:
+7200 − 600 с запаса на дообучение и запись (`AGENT_TIME_MARGIN`). За 60 с до лимита (`AGENT_HARD_MARGIN`)
+таймер завершает процесс сам, даже если завис fit или SQL: к этому моменту ответ уже на диске (атомарная запись).
+
+Данные из БД (`agent_db.py`, клиент `agent_pg.py` на стандартной библиотеке — драйвера нет в утверждённом
+requirements.txt): роли таблиц, джойны справочников с проверкой ключей, почасовые ряды строго из прошлого,
+история сущностей, ранний ответ-заглушка. Проверка без отправок: `AGENT_DEV_HOLDOUT=auto` и
+`scripts/score_holdout.py`; скрипты сервера — `scripts/server_*.sh`.
+
+LLM: Qwen организаторов, лимит `AGENT_MAX_COST=25` ₽ на запуск, рассуждения выключены (`AGENT_THINK=0`).
+Если рубли тратятся быстрее времени, раунд делает offline-плейбук (`AGENT_LLM_PACE=0` — выключить).
+Журнал запуска: `agent_runs/<время>/` (`agent.log`, `experiments.jsonl`, `llm_calls.jsonl`, `llm_report.md`).
 
 Проверка LLM-цикла без ключа: `python tests/fake_llm_server.py 8765`, затем запуск с
 `OPENAI_BASE_URL=http://127.0.0.1:8765/v1 OPENAI_MODEL=fake`. Последний запрос к LLM
@@ -66,13 +75,13 @@ python solution.py path/to/task.md --offline --time-budget 300
 ## Сборка для платформы
 
 ```bash
-python scripts/package.py      # -> dist/solution.zip (solution.py + requirements.txt + agent_*.py в корне, ~50 КБ)
+python scripts/package.py      # -> dist/solution.zip (solution.py + requirements.txt + agent_*.py в корне, ~105 КБ)
 ```
 Архив проверен: распакован в чужую папку с пробелами/кириллицей и запущен на задаче. `Dockerfile` повторяет
 условия платформы (Python 3.12, версии из requirements.txt), но собрать его на этой машине пока не удалось —
 Docker не установлен.
 
-Полезные переменные: `AGENT_TIME_BUDGET` (по умолчанию 600 с), `AGENT_FOLDS` (2), `AGENT_FINAL_SEEDS` (3),
+Полезные переменные: `AGENT_TIME_BUDGET` (по умолчанию 6600 с), `AGENT_FOLDS` (2), `AGENT_FINAL_SEEDS` (3),
 `AGENT_SAVE_PREDS=1` (сохранять предсказания фолдов для анализа), `AGENT_MAX_TOKENS`, `AGENT_LLM_TIMEOUT`.
 
 ## Локальная LLM (Ollama)
@@ -105,9 +114,11 @@ python solution.py path/to/task.md --time-budget 1200
 
 Дубли строк, выбросы и столбцы «почти числа» не исправляются, а попадают в заметки `automatic_cleaning.notes`, которые видит LLM. Отключить очистку: `AGENT_CLEAN=0`.
 
-`agent_knowledge.py` — короткие советы для LLM по форме данных и метрике (очистка, время, ключ сущности, AP, MAE, мало данных). В запрос попадают только подходящие разделы. Каждый совет ссылается на операцию, которую агент умеет выполнять. Отключить: `AGENT_KNOWLEDGE=0`.
+`agent_knowledge.py` — короткие советы для LLM по форме данных и метрике (очистка, время, ключ сущности, AP, MAE, мало данных). В запрос попадают только подходящие разделы. Каждый совет ссылается на операцию, которую агент умеет выполнять. Отключить: `AGENT_KNOWLEDGE=0`, прежняя версия текстов — `AGENT_KNOWLEDGE=v1`.
+
+`agent_playbooks.py` — плейбуки приёмов предобработки под тип задачи (общий, классификация, регрессия);
+добавляются к системному промпту. Лежат строками в .py, потому что в ZIP попадают только .py-модули.
 
 ## Дальше
-- подключить API организаторов (Qwen 27B) и сравнить LLM-исследователя с offline-плейбуком;
-- проверить на Python 3.12 с версиями из `requirements.txt` (собрать Dockerfile или conda-окружение);
-- выбрать бюджет времени для сабмита (`AGENT_TIME_BUDGET`, по умолчанию 600 с из 10 800 доступных).
+- проверить итоговый ZIP на сервере финала в режиме `AGENT_DEV_HOLDOUT=auto` на обеих базах;
+- Dockerfile с Python 3.12 и версиями из requirements.txt так и не собран локально.

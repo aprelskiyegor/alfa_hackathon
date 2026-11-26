@@ -42,11 +42,26 @@ def _auc(y, proba, classes):
     return float(skm.roc_auc_score(y, proba, labels=classes, multi_class="ovr", average="macro"))
 
 
+def _average_precision(y, proba, classes):
+    """PR-AUC (sklearn average_precision_score) по вероятности положительного класса classes[1]."""
+    if len(classes) == 2:
+        return float(skm.average_precision_score(np.asarray(y) == classes[1], proba[:, 1]))
+    onehot = (np.asarray(y)[:, None] == np.asarray(classes)[None, :]).astype(int)
+    return float(skm.average_precision_score(onehot, proba, average="macro"))
+
+
 METRICS = {
     "rmse": Metric("rmse", "regression", False, _rmse),
     "rmsle": Metric("rmsle", "regression", False, _rmsle),
     "mae": Metric("mae", "regression", False, lambda y, p: float(skm.mean_absolute_error(y, p))),
     "mape": Metric("mape", "regression", False, _mape),
+    "mse": Metric("mse", "regression", False, lambda y, p: float(skm.mean_squared_error(y, p))),
+    "medae": Metric("medae", "regression", False, lambda y, p: float(skm.median_absolute_error(y, p))),
+    "smape": Metric("smape", "regression", False, lambda y, p: float(np.mean(
+        2 * np.abs(np.asarray(p, float) - np.asarray(y, float))
+        / np.maximum(np.abs(np.asarray(y, float)) + np.abs(np.asarray(p, float)), 1e-9)))),
+    "wape": Metric("wape", "regression", False, lambda y, p: float(
+        np.abs(np.asarray(y, float) - np.asarray(p, float)).sum() / max(np.abs(np.asarray(y, float)).sum(), 1e-9))),
     "r2": Metric("r2", "regression", True, lambda y, p: float(skm.r2_score(y, p))),
     "macro_f1": Metric("macro_f1", "classification", True,
                        lambda y, pr, c: float(skm.f1_score(y, _labels(pr, c), labels=c, average="macro", zero_division=0))),
@@ -54,9 +69,24 @@ METRICS = {
                           lambda y, pr, c: float(skm.f1_score(y, _labels(pr, c), labels=c, average="weighted", zero_division=0))),
     "f1": Metric("f1", "classification", True,
                  lambda y, pr, c: float(skm.f1_score(np.asarray(y) == c[1], _labels(pr, c) == c[1], zero_division=0))),
+    # Редкие метрики приватных задач: без них MCC/Recall/kappa распознавались как ROC-AUC (вероятности вместо
+    # меток), а SMAPE/WAPE — как RMSE.
+    "balanced_accuracy": Metric("balanced_accuracy", "classification", True,
+                                lambda y, pr, c: float(skm.balanced_accuracy_score(y, _labels(pr, c)))),
+    "mcc": Metric("mcc", "classification", True,
+                  lambda y, pr, c: float(skm.matthews_corrcoef(y, _labels(pr, c)))),
+    "cohen_kappa": Metric("cohen_kappa", "classification", True,
+                          lambda y, pr, c: float(skm.cohen_kappa_score(y, _labels(pr, c)))),
+    "recall": Metric("recall", "classification", True, lambda y, pr, c: float(
+        skm.recall_score(np.asarray(y) == c[1], _labels(pr, c) == c[1], zero_division=0) if len(c) == 2
+        else skm.recall_score(y, _labels(pr, c), labels=c, average="macro", zero_division=0))),
+    "precision": Metric("precision", "classification", True, lambda y, pr, c: float(
+        skm.precision_score(np.asarray(y) == c[1], _labels(pr, c) == c[1], zero_division=0) if len(c) == 2
+        else skm.precision_score(y, _labels(pr, c), labels=c, average="macro", zero_division=0))),
     "accuracy": Metric("accuracy", "classification", True,
                        lambda y, pr, c: float(skm.accuracy_score(y, _labels(pr, c)))),
     "roc_auc": Metric("roc_auc", "classification", True, _auc),
+    "average_precision": Metric("average_precision", "classification", True, _average_precision),
     "log_loss": Metric("log_loss", "classification", False,
                        lambda y, pr, c: float(skm.log_loss(y, np.clip(pr, 1e-15, 1), labels=c))),
 }
@@ -64,7 +94,9 @@ METRICS = {
 
 def normalize_metric(name: str) -> str:
     name = str(name).strip().lower().replace("-", "_").replace(" ", "_")
-    aliases = {"f1_macro": "macro_f1", "auc": "roc_auc", "logloss": "log_loss", "acc": "accuracy"}
+    aliases = {"f1_macro": "macro_f1", "auc": "roc_auc", "logloss": "log_loss", "acc": "accuracy",
+               "ap": "average_precision", "pr_auc": "average_precision", "prauc": "average_precision",
+               "average_precision_score": "average_precision", "mean_absolute_error": "mae"}
     name = aliases.get(name, name)
     if name not in METRICS:
         raise ValueError(f"Неизвестная метрика: {name}")

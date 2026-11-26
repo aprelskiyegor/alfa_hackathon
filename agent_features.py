@@ -264,7 +264,19 @@ def find_entity_keys(train: pd.DataFrame, test: pd.DataFrame, feature_cols: list
     else:
         y = train[target].astype(str).to_numpy()
     date_parts = ("__ts_days", "__year", "__month", "__day", "__dow", "__hour")
-    pool = [c for c in feature_cols if c not in exclude and not c.endswith(date_parts) and 10 < train[c].nunique() < 0.95 * n]
+    derived = ("__mean", "__lag", "__dev", "__hours", "hours_", "hist__", "match__", "__rows", "__max_")
+
+    def discrete(c):  # ID-подобная: категория или целое; производные и вещественные признаки — не ключ сущности
+        s = train[c]
+        if any(m in c for m in derived):
+            return False
+        if s.dtype == object or str(s.dtype) == "category":
+            return True
+        v = pd.to_numeric(s, errors="coerce").dropna()
+        return len(v) > 0 and bool(np.allclose(v.head(5000), np.round(v.head(5000))))
+
+    pool = [c for c in feature_cols if c not in exclude and not c.endswith(date_parts)
+            and 10 < train[c].nunique() < 0.95 * n and discrete(c)]
     base_purity = 0.0 if task_type == "regression" else float(pd.Series(y).value_counts(normalize=True).iloc[0])
     codes_tr = {c: train[c].astype(str).to_numpy() for c in pool}
     codes_te = {c: test[c].astype(str).to_numpy() for c in pool}

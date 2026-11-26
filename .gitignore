@@ -9,3 +9,4 @@ tests/last_llm_request.json
 .DS_Store
 .idea/
 dist/
+agent_work/
