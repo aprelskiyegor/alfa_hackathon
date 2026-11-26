@@ -212,8 +212,8 @@ def _expand_text(train: pd.DataFrame, test: pd.DataFrame, skip: set, top_words: 
         found.append(c)
         both = pd.concat([train[c], test[c]], ignore_index=True).fillna("").astype(str).str.lower()
         tokens = both.str.findall(r"\w+")
-        counts = pd.Series([t for row in tokens for t in set(row)]).value_counts()
-        vocab = [w for w, k in counts.items() if k >= max(5, 0.005 * len(both))][:top_words]
+        counts = pd.Series([t for row in tokens.iloc[:len(train)] for t in set(row)]).value_counts()
+        vocab = [w for w, k in counts.items() if k >= max(5, 0.005 * len(train))][:top_words]
         feats = {f"{c}__len": both.str.len(), f"{c}__words": tokens.str.len()}
         for i, w in enumerate(vocab):
             safe = re.sub(r"\W", "_", w)[:20] or f"t{i}"
@@ -293,16 +293,24 @@ def discover(task_path: Path, *, on_base=None, db_input=None) -> tuple[Task, pd.
     declared_metric = _metric_from_text(metric_lines, None, 0)
     if declared_metric:
         task_type = METRICS[declared_metric].task_type
-    elif y.dtype == object or y.dtype == bool or str(y.dtype) == "category":
-        task_type = "classification"
     elif says_reg and not says_cls:
         task_type = "regression"
     elif says_cls and not says_reg:
+        task_type = "classification"
+    elif not pd.api.types.is_numeric_dtype(y) or pd.api.types.is_bool_dtype(y):
         task_type = "classification"
     else:
         is_int = np.allclose(y.dropna(), np.round(y.dropna()))
         task_type = "classification" if is_int and y.nunique() <= 30 else "regression"
 
+    if task_type == "regression":
+        y = pd.to_numeric(y, errors="coerce").replace([np.inf, -np.inf], np.nan)
+    dropped_labels = int(y.isna().sum())
+    train = train.loc[y.notna()].copy().reset_index(drop=True)
+    train[target] = y.dropna().to_numpy()
+    y = train[target]
+    if y.empty:
+        raise ValueError("Нет строк train с пригодным таргетом")
     classes = sorted(y.dropna().unique().tolist(), key=str) if task_type == "classification" else []
     if len(classes) == 2:
         positive = _positive_class(text, classes, y)
@@ -320,6 +328,8 @@ def discover(task_path: Path, *, on_base=None, db_input=None) -> tuple[Task, pd.
         elif len(classes) == 2 and (metric in {"average_precision", "roc_auc", "log_loss"} or _sample_is_probability(sample, target)):
             output_mode = "proba"
 
+    from agent_cleaning import clean_features
+    value_changes = clean_features(train, test, {id_col, target}, dictionary)
     cleaning = _clean_columns(train, test, skip={id_col, target}, dictionary=dictionary)
     _expand_dates(train, test, skip={id_col, target})
     _expand_text(train, test, skip={id_col, target})
@@ -334,7 +344,7 @@ def discover(task_path: Path, *, on_base=None, db_input=None) -> tuple[Task, pd.
                 sample_path=sample_path, dictionary_path=dictionary_path, id_col=id_col, target=target,
                 task_type=task_type, metric=metric, output_mode=output_mode, classes=classes,
                 cat_cols=cat_cols, feature_cols=feature_cols, dictionary=dictionary, sample=sample)
-    task.cleaning = cleaning
+    task.cleaning = {**cleaning, "values": value_changes, "dropped_labels": dropped_labels}
     task.db_schema = schema
     task.db_joins = joins
     return task, train, test
@@ -354,10 +364,16 @@ def profile(task: Task, train: pd.DataFrame, test: pd.DataFrame) -> dict:
             info["unseen_in_test_share"] = round(float((~t.dropna().astype(str).isin(seen)).mean()) if t.notna().any() else 0.0, 4)
             info["top"] = s.astype(str).value_counts().head(5).to_dict()
         else:
-            num = pd.to_numeric(s, errors="coerce")
-            info.update({"min": float(np.nanmin(num)) if num.notna().any() else None,
-                         "max": float(np.nanmax(num)) if num.notna().any() else None,
+            num = pd.to_numeric(s, errors="coerce").replace([np.inf, -np.inf], np.nan)
+            test_num = pd.to_numeric(t, errors="coerce").replace([np.inf, -np.inf], np.nan).dropna()
+            low, high = num.min(), num.max()
+            info.update({"min": float(low) if num.notna().any() else None,
+                         "max": float(high) if num.notna().any() else None,
                          "zeros_share": round(float((num == 0).mean()), 4)})
+            if num.notna().any() and not test_num.empty:
+                info["median_train"] = float(num.median())
+                info["median_test"] = float(test_num.median())
+                info["outside_train_range_share"] = round(float(((test_num < low) | (test_num > high)).mean()), 4)
         desc = task.dictionary.get(c, {}).get("description_ru")
         if desc:
             info["description"] = desc[:120]

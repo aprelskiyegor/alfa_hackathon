@@ -16,6 +16,7 @@ import pandas as pd
 OPS_DOC = {
     "drop": '{"op":"drop","cols":[...]} — удалить признаки',
     "to_nan": '{"op":"to_nan","cols":[...],"values":[0,-1]} — заменить «мусорные» значения на пропуск',
+    "mask_stale": '{"op":"mask_stale","cols":[...],"age_col":"...","max_hours":1} — скрыть значения связанных признаков старше порога',
     "log1p": '{"op":"log1p","cols":[...]} — log1p(|x|)*sign(x) для тяжёлых хвостов',
     "missing_flags": '{"op":"missing_flags","cols":[...]} — индикаторы пропусков (cols можно опустить = все с пропусками)',
     "freq_encode": '{"op":"freq_encode","cols":[...]} — частота значения категории',
@@ -64,9 +65,13 @@ def _existing(df, cols):
     return list(cols)
 
 
-def apply_ops(df: pd.DataFrame, cat_cols: list[str], ops: list[dict]) -> tuple[pd.DataFrame, list[str]]:
-    """df — признаки train+test подряд. Возвращает новый df и список категориальных."""
+FIT_DEPENDENT_OPS = {"freq_encode", "group_stats", "bin"}
+
+
+def apply_ops(df: pd.DataFrame, cat_cols: list[str], ops: list[dict], *, fit_rows=None) -> tuple[pd.DataFrame, list[str]]:
+    """Learn aggregate feature statistics from fit_rows, then transform all rows."""
     df = df.copy()
+    fit_rows = slice(None) if fit_rows is None else fit_rows
     cats = list(cat_cols)
     for op in ops or []:
         kind = op.get("op")
@@ -77,6 +82,22 @@ def apply_ops(df: pd.DataFrame, cat_cols: list[str], ops: list[dict]) -> tuple[p
         elif kind == "to_nan":
             for c in _existing(df, op["cols"]):
                 df[c] = df[c].where(~df[c].isin(op.get("values", [0])), np.nan)
+        elif kind == "mask_stale":
+            age_col = op.get("age_col")
+            limit = op.get("max_hours")
+            if not isinstance(age_col, str) or not age_col.endswith("___hours_since_bucket_end"):
+                raise ValueError("mask_stale: нужен столбец возраста почасового соединения")
+            if not isinstance(limit, (int, float)) or isinstance(limit, bool) or not np.isfinite(limit) or limit <= 0:
+                raise ValueError("mask_stale: max_hours должен быть положительным конечным числом")
+            columns = op.get("cols")
+            prefix = age_col.removesuffix("___hours_since_bucket_end") + "_"
+            if not isinstance(columns, list) or not columns or any(
+                not isinstance(c, str) or not c.startswith(prefix) or c == age_col for c in columns
+            ):
+                raise ValueError("mask_stale: cols должны принадлежать той же таблице, что и age_col")
+            _existing(df, [age_col, *columns])
+            age = _num(df, age_col)
+            df[columns] = df[columns].where(age.le(limit), axis=0)
         elif kind == "log1p":
             for c in _existing(df, op["cols"]):
                 x = _num(df, c)
@@ -87,7 +108,8 @@ def apply_ops(df: pd.DataFrame, cat_cols: list[str], ops: list[dict]) -> tuple[p
                 df[f"{c}__isna"] = df[c].isna().astype(np.int8)
         elif kind == "freq_encode":
             for c in _existing(df, op["cols"]):
-                df[f"{c}__freq"] = df[c].map(df[c].value_counts(normalize=True, dropna=False)).astype(float)
+                counts = df[c].iloc[fit_rows].value_counts(normalize=True, dropna=False)
+                df[f"{c}__freq"] = df[c].map(counts).astype(float).fillna(0.0)
         elif kind == "group_stats":
             by = op["by"] if isinstance(op["by"], list) else [op["by"]]
             _existing(df, by)
@@ -95,12 +117,18 @@ def apply_ops(df: pd.DataFrame, cat_cols: list[str], ops: list[dict]) -> tuple[p
             name = "_".join(by)
             for c in _existing(df, op["cols"]):
                 x = _num(df, c)
-                grouped = x.groupby(key)
+                grouped = x.iloc[fit_rows].groupby(key.iloc[fit_rows])
                 for stat in op.get("stats", ["mean"]):
                     if stat == "rank_pct":
-                        df[f"{c}__rank_in_{name}"] = grouped.rank(pct=True)
+                        rank = pd.Series(np.nan, index=df.index)
+                        reference = {group: np.sort(values.dropna().to_numpy()) for group, values in grouped}
+                        for group, entries in x.dropna().groupby(key):
+                            values = reference.get(group)
+                            if values is not None and len(values):
+                                rank.loc[entries.index] = np.searchsorted(values, entries, side="right") / len(values)
+                        df[f"{c}__rank_in_{name}"] = rank
                     elif stat in {"mean", "std", "median", "min", "max", "count"}:
-                        df[f"{c}__{stat}_by_{name}"] = grouped.transform(stat)
+                        df[f"{c}__{stat}_by_{name}"] = key.map(grouped.agg(stat))
                     if stat == "mean":
                         df[f"{c}__dev_by_{name}"] = x - df[f"{c}__mean_by_{name}"]
         elif kind in {"ratio", "diff", "product"}:
@@ -126,7 +154,15 @@ def apply_ops(df: pd.DataFrame, cat_cols: list[str], ops: list[dict]) -> tuple[p
             cats.append(new)
         elif kind == "bin":
             for c in _existing(df, op["cols"]):
-                df[f"{c}__bin"] = pd.qcut(_num(df, c), q=int(op.get("q", 10)), labels=False, duplicates="drop")
+                values = _num(df, c).replace([np.inf, -np.inf], np.nan)
+                observed = values.iloc[fit_rows].dropna()
+                name = f"{c}__bin"
+                if observed.nunique() < 2:
+                    df[name] = np.nan
+                    continue
+                _, edges = pd.qcut(observed, q=int(op.get("q", 10)), duplicates="drop", retbins=True)
+                edges[0], edges[-1] = -np.inf, np.inf
+                df[name] = pd.cut(values, bins=edges, labels=False, include_lowest=True)
         elif kind == "custom":
             code = op["code"]
             _check_custom(code)
@@ -200,6 +236,34 @@ def _lag(key, times, Y, train_rows, n):
     return lag, gap
 
 
+def _temporal_encode(key, times, Y, train_rows, smoothing):
+    """Apply cumulative group statistics from periods strictly before each row."""
+    columns = [f"value_{i}" for i in range(Y.shape[1])]
+    history = pd.DataFrame(Y[train_rows], columns=columns).assign(
+        key=key[train_rows], timestamp=times[train_rows], count=1,
+    ).dropna(subset=["timestamp"])
+    query = pd.DataFrame({"key": key, "timestamp": times, "row": np.arange(len(key))})
+    query = query.dropna(subset=["timestamp"]).sort_values("timestamp")
+    result = np.full((len(key), len(columns)), np.nan)
+    counts = np.zeros(len(key))
+    if history.empty or query.empty:
+        return result, counts
+    stats = columns + ["count"]
+    grouped = history.groupby(["key", "timestamp"], as_index=False)[stats].sum().sort_values("timestamp")
+    grouped[stats] = grouped.groupby("key", sort=False)[stats].cumsum()
+    overall = history.groupby("timestamp", as_index=False)[stats].sum()
+    overall[stats] = overall[stats].cumsum()
+    local = pd.merge_asof(query, grouped, on="timestamp", by="key", allow_exact_matches=False)
+    global_stats = pd.merge_asof(query, overall, on="timestamp", allow_exact_matches=False)
+    known = local["count"].notna().to_numpy()
+    rows = local.loc[known, "row"].to_numpy()
+    count = local.loc[known, "count"].to_numpy()
+    prior = global_stats.loc[known, columns].to_numpy() / global_stats.loc[known, "count"].to_numpy()[:, None]
+    result[rows] = (local.loc[known, columns].to_numpy() + smoothing * prior) / (count[:, None] + smoothing)
+    counts[rows] = count
+    return result, counts
+
+
 def apply_target_ops(df: pd.DataFrame, ops: list[dict], y_train: np.ndarray, n_train: int, train_rows: np.ndarray,
                      classes: list | None, seed: int = 42, folds: int = 5, time_values=None) -> pd.DataFrame:
     """df — признаки train+test подряд. train_rows — строки train, чьи таргеты разрешено видеть
@@ -230,13 +294,19 @@ def apply_target_ops(df: pd.DataFrame, ops: list[dict], y_train: np.ndarray, n_t
             continue
         smoothing = float(op.get("smoothing", 5))
         k = Y.shape[1] if Y.ndim == 2 else 1
-        enc = np.full((len(df), k), np.nan)
-        cnt = np.zeros(len(df))
-        other = np.setdiff1d(np.arange(len(df)), train_rows)
-        enc[other], cnt[other] = _encode(key[train_rows], Y[train_rows], key[other], smoothing)
-        for a, b in KFold(folds, shuffle=True, random_state=seed).split(train_rows):
-            rows_a, rows_b = train_rows[a], train_rows[b]
-            enc[rows_b], cnt[rows_b] = _encode(key[rows_a], Y[rows_a], key[rows_b], smoothing)
+        if time_values is not None:
+            enc, cnt = _temporal_encode(key, np.asarray(time_values, float),
+                                        Y.reshape(len(Y), -1), train_rows, smoothing)
+        else:
+            enc = np.full((len(df), k), np.nan)
+            cnt = np.zeros(len(df))
+            other = np.setdiff1d(np.arange(len(df)), train_rows)
+            enc[other], cnt[other] = _encode(key[train_rows], Y[train_rows], key[other], smoothing)
+            splits = min(folds, len(train_rows))
+            if splits >= 2:
+                for a, b in KFold(splits, shuffle=True, random_state=seed).split(train_rows):
+                    rows_a, rows_b = train_rows[a], train_rows[b]
+                    enc[rows_b], cnt[rows_b] = _encode(key[rows_a], Y[rows_a], key[rows_b], smoothing)
         if classes:
             for j, c in enumerate(classes):
                 df[f"te_{name}__{c}"] = enc[:, j]

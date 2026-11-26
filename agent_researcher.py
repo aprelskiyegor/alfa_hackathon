@@ -51,6 +51,15 @@ def normalize_spec(spec: dict, task, best_spec: dict | None) -> dict:
         hints = {k: difflib.get_close_matches(k, sorted(valid_params(checked.family)), n=2) for k in unknown}
         raise ValueError(f"неизвестные параметры для {checked.family}: "
                          + "; ".join(f"{k} (возможно {', '.join(v)})" if v else k for k, v in hints.items()))
+    if checked.family == "histgb" and "loss" in checked.params:
+        allowed = ({"squared_error", "absolute_error", "gamma", "poisson", "quantile"}
+                   if task.task_type == "regression" else {"log_loss"})
+        if checked.params["loss"] not in allowed:
+            raise ValueError(f"histgb: поддерживаемые loss для {task.task_type}: {sorted(allowed)}")
+        if checked.params["loss"] == "quantile":
+            level = checked.params.get("quantile")
+            if not isinstance(level, (int, float)) or not 0 < level < 1:
+                raise ValueError("histgb loss=quantile требует параметр quantile в интервале (0, 1)")
     features = [op.model_dump() for op in checked.features]
     target = getattr(task, "target", None)
     for op in features:  # таргет как столбец признака: LLM писала target_lag cols=['cnt'] — это не ключ сущности
@@ -107,6 +116,7 @@ SYSTEM_PROMPT = """Ты — ведущий ML-исследователь в ав
 - Каждая гипотеза должна опираться на конкретный факт из диагностики или профиля и менять ОДНУ понятную вещь относительно лучшей модели (признаки ИЛИ модель ИЛИ таргет ИЛИ веса). Так результат интерпретируем.
 - Не повторяй уже проверенные спецификации: полный список проверенного — already_tried (семейство|таргет|операции|параметры => скор). Повтор отклоняется без обучения и тратит раунд. Если гипотеза не подтвердилась — учти это, не долби одно направление; после нескольких неудач меняй тип хода (признаки ↔ семейство ↔ таргет ↔ веса).
 - Гипотеза должна совпадать со spec: обещаешь лаги — добавь target_lag по ключу сущности; обещаешь log1p — поставь target_transform. Поле applied в истории показывает, что реально изменилось.
+- Для связанных таблиц смотри database_joins: usable_coverage_by_fold, возраст измерений и конфликты. Если возраст измерений меняется, проверь mask_stale с порогом по профилю. Проверяй вклад одной таблицы через drop её столбцов при тех же настройках модели.
 - Признаки, сильно отличающиеся между train и test (adversarial check), могут вредить — проверяй их удаление.
 - Не используй id и не пытайся восстановить таргет из test.
 
@@ -149,12 +159,21 @@ def _compact_profile(profile: dict, limit: int = 80) -> dict:
             parts.append(f"unseen_in_test={info['unseen_in_test_share']:.2f}")
         if info.get("min") is not None:
             parts.append(f"range=[{info['min']:.4g}, {info['max']:.4g}]")
+        if "median_test" in info and info["median_train"] != info["median_test"]:
+            parts.append(f"median train/test={info['median_train']:.4g}/{info['median_test']:.4g}")
+        if info.get("outside_train_range_share"):
+            parts.append(f"outside_train_range={info['outside_train_range_share']:.2%}")
         if info.get("zeros_share", 0) > 0.05:
             parts.append(f"zeros={info['zeros_share']:.2f}")
         if info.get("description"):
             parts.append(info["description"][:70])
         lines.append(f"{name}: " + "; ".join(parts))
-    rest = {k: v for k, v in profile.items() if k != "features"}
+    rest = {k: v for k, v in profile.items() if k not in {"features", "database_joins"}}
+    if profile.get("database_joins"):
+        rest["database_joins"] = [
+            {**join, "feature_columns": join.get("feature_columns", [])[:16]}
+            for join in profile["database_joins"][:16]
+        ]
     return {**rest, "features (dtype; nunique; missing train/test; ...)": lines}
 
 
@@ -254,7 +273,7 @@ class LLMResearcher:
                             "РЕАЛЬНО изменил (если там nothing/0 новых столбцов — гипотеза не была проверена)",
             "already_tried": _tried_summary(state["history"]),
             "best": copy.deepcopy(state["best"]), "budget": state["budget"],
-            "previous_errors": state.get("errors", [])[-3:],
+            "previous_errors": state.get("errors", [])[-10:],
         }
         content = self._fit_prompt(payload, state)
         messages = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": content}]
@@ -293,6 +312,50 @@ class OfflineResearcher:
         def add(hypothesis, spec, strong=False):
             plan.append((hypothesis, spec, strong))
 
+        for join in prof.get("database_joins", []):
+            columns = join.get("feature_columns", [])
+            if columns and best:
+                relation = ".".join(join["relation"])
+                age = join.get("age_column")
+                age_train = (join.get("age_hours_train_test") or [{}])[0]
+                if age in columns and len(columns) > 1:
+                    oldest = age_train.get("max", 0)
+                    prior_masks = [op for op in best.get("features", [])
+                                   if op["op"] == "mask_stale" and op.get("age_col") == age]
+                    for hours in (1, 2, 3):
+                        if hours >= oldest:
+                            break
+                        add(f"{relation}: проверить порог возраста {hours} ч",
+                            {"extends_best": True, "remove_features": prior_masks,
+                             "features": [{"op": "mask_stale", "age_col": age,
+                                           "cols": [c for c in columns if c != age], "max_hours": hours}]})
+                add(f"Проверить вклад {relation}: сравнить текущую модель с удалением признаков этой таблицы",
+                    {"extends_best": True, "features": [{"op": "drop", "cols": columns}]})
+
+        segments = diag.get("segments_across_folds") or diag.get("worst_segments", [])
+        difficult_segments = [s for s in segments if s["error_lift"] >= 1.5]
+        missing_segments = list(dict.fromkeys(
+            s["feature"] for s in difficult_segments
+            if s["value"] == "<missing>" and s["feature"] in prof["features"]
+        ))
+        if missing_segments:
+            column = missing_segments[0]
+            add(f"строки с пропуском в {column} дают непропорционально много ошибки: добавить индикатор",
+                {"extends_best": True, "features": [{"op": "missing_flags", "cols": [column]}]})
+
+        if state.get("validation", {}).get("kind") == "time":
+            features = prof["features"]
+            hour = next((c for c in ("hr", "hour") if 2 <= features.get(c, {}).get("nunique", 0) <= 24), None)
+            day = next((c for c in ("workingday", "is_workday", "weekday", "day_of_week")
+                        if 2 <= features.get(c, {}).get("nunique", 0) <= 7), None)
+            if hour and day:
+                segment = next((s for s in difficult_segments if s["feature"] == hour), None)
+                evidence = (f"{hour}={segment['value']}: доля ошибки выше доли строк "
+                            f"в {segment['error_lift']:.1f} раза" if segment else
+                            "влияние часа может зависеть от типа дня")
+                add(f"{evidence}: проверить {hour} × {day}",
+                    {"extends_best": True, "features": [{"op": "combine", "cols": [hour, day]}]})
+
         def add_linear(strong):
             # Дешёвая проверка ДО дорогих семейств: если зависимость близка к линейной, бустинги проигрывают
             # (синтетика из сравнения в main: Ridge 20.4 RMSE против 38.8). Стояла после CatBoost — на коротком
@@ -301,7 +364,7 @@ class OfflineResearcher:
                 {"extends_best": True, "family": "linear"}, strong=strong)
 
         for key in prof.get("entity_keys", []):
-            add(f"ключ сущности {key['cols']} покрывает {key['test_rows_with_known_key']:.0%} test: "
+            add(f"кандидат в группирующий ключ {key['cols']} покрывает {key['test_rows_with_known_key']:.0%} test: "
                 "средний таргет той же сущности в train (out-of-fold)",
                 {"extends_best": True, "features": [{"op": "target_encode", "cols": key["cols"]}]}, strong=True)
             if state.get("validation", {}).get("kind") == "time":
@@ -403,9 +466,19 @@ class OfflineResearcher:
         """
         best = (state.get("best") or {}).get("spec") or {}
         rng = np.random.default_rng(len(state.get("seen_specs", ())) + 7)
+        weights = []
+        for family in self.SPACE:
+            attempts = [h for h in state.get("history", []) if (h.get("spec") or {}).get("family") == family]
+            scores = [h["score"] for h in attempts if h.get("status") == "ok" and h.get("score") is not None]
+            cost = sum(h.get("seconds") or 0 for h in attempts)
+            chooser = max if self.task.maximize else min
+            distance = abs(chooser(scores) - state["best"]["score"]) if scores and state.get("best") else 0
+            scale = max(abs((state.get("best") or {}).get("score", 0)), 1e-6)
+            weights.append(1 / ((1 + cost / 60) ** 0.5 * (1 + distance / scale)))
+        weights = np.asarray(weights) / sum(weights)
         moves = []
         for i in range(n):
-            family = best.get("family", "lightgbm") if i % 2 == 0 else str(rng.choice(list(self.SPACE)))
+            family = best.get("family", "lightgbm") if i % 2 == 0 else str(rng.choice(list(self.SPACE), p=weights))
             if family not in self.SPACE:
                 family = "lightgbm"
             space = self.SPACE[family]
@@ -421,7 +494,7 @@ class OfflineResearcher:
         out = []
         best_spec = (state.get("best") or {}).get("spec")
         plan = self._plan(state)
-        if not strong_only:
+        if not strong_only and state.get("allow_offline_tuning", True):
             plan = plan + self._tuning_moves(state, n=8)
         for hypothesis, spec, strong in plan:
             if strong_only and not strong:

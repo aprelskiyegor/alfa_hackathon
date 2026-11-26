@@ -1,0 +1,22 @@
+{
+  "database": "pilot_0ue4yy_credit",
+  "driver": "psycopg",
+  "roles": {
+    "train": "train",
+    "test": "test",
+    "sample": "sample_submission",
+    "target": "default_next_month"
+  },
+  "id_col": "id",
+  "event_time": null,
+  "joins": [],
+  "train_shape": [
+    24000,
+    25
+  ],
+  "test_shape": [
+    6000,
+    24
+  ],
+  "seconds": 0.8
+}

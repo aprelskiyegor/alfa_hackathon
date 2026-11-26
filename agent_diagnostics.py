@@ -20,8 +20,12 @@ def _segments_regression(frame: pd.DataFrame, residual: np.ndarray, columns: lis
     total = sq.sum() or 1.0
     rows = []
     for col in columns:
-        key = frame[col].astype(str) if frame[col].dtype == object or str(frame[col].dtype) == "category" \
-            else pd.qcut(pd.to_numeric(frame[col], errors="coerce"), 5, duplicates="drop").astype(str)
+        values = frame[col]
+        if not pd.api.types.is_numeric_dtype(values) or values.nunique() <= 24:
+            key = values.astype("string").fillna("<missing>")
+        else:
+            numbers = pd.to_numeric(values, errors="coerce").replace([np.inf, -np.inf], np.nan)
+            key = pd.qcut(numbers, 5, duplicates="drop").astype("string").fillna("<missing>")
         g = pd.DataFrame({"k": key.to_numpy(), "sq": sq, "res": residual}).groupby("k")
         stats = g.agg(n=("sq", "size"), sse=("sq", "sum"), bias=("res", "mean"))
         stats["row_share"] = stats["n"] / len(frame)
@@ -70,7 +74,10 @@ def diagnose(task, model, X_fit, y_fit, X_valid, y_valid, valid_pred, raw_valid:
              "rmse": round(float(np.sqrt((g.res ** 2).mean())), 3)} for k, g in by_q]
         cols = list(dict.fromkeys(task.cat_cols + list(out.get("feature_importance_top", {}))[:5]))
         cols = [c for c in cols if c in raw_valid.columns][:8]
-        out["worst_segments"] = _segments_regression(raw_valid.reset_index(drop=True), res, cols)
+        calendar = [c for c in ("hr", "hour", "workingday", "is_workday", "weekday", "day_of_week")
+                    if c in raw_valid and 2 <= raw_valid[c].nunique() <= 24]
+        out["worst_segments"] = _segments_regression(
+            raw_valid.reset_index(drop=True), res, list(dict.fromkeys(calendar + cols)))
         worst = np.argsort(-np.abs(res))[:5]
         show = [c for c in list(out.get("feature_importance_top", {}))[:6] if c in raw_valid.columns]
         out["largest_errors"] = [{"y": round(float(y[i]), 3), "pred": round(float(p[i]), 3),

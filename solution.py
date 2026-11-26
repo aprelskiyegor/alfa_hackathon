@@ -33,7 +33,7 @@ def main(argv=None, *, started_at=None) -> int:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--n-jobs", type=int, default=None)
     parser.add_argument("--run-dir", default=None)
-    parser.add_argument("--folds", type=int, default=int(os.getenv("AGENT_FOLDS", 2)),
+    parser.add_argument("--folds", type=int, default=int(os.getenv("AGENT_FOLDS", 3)),
                         help="число валидационных фолдов (временных периодов или повторов holdout)")
     args = parser.parse_args(argv)
     if args.env_file is not None:

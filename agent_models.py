@@ -184,6 +184,12 @@ class Model:
             self._floor = float(np.quantile(positive, 0.001)) if len(positive) else 1e-6
             base = self._base(X)
         y_enc = self._y_forward(y, base)
+        if self.family == "histgb" and self.task.task_type == "regression":
+            loss = self.params.get("loss")
+            if loss == "poisson" and ((y_enc < 0).any() or not (y_enc > 0).any()):
+                raise ValueError("histgb poisson: после transform/offset нужны неотрицательные значения и хотя бы одно положительное; используйте squared_error")
+            if loss == "gamma" and (y_enc <= 0).any():
+                raise ValueError("histgb gamma: после transform/offset все значения должны быть положительными")
         Xp = _prepare(X, self.cats, self.family)
         self._extra_template = [_prepare(e, self.cats, self.family) for e in X_extra]
         if self.family != "catboost":

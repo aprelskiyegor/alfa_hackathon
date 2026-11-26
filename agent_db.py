@@ -11,7 +11,7 @@ def enabled():
 
 
 def read_task_tables(*, database_template, local_template=None, on_base=None):
-    from agent_relational import enrich
+    from agent_relational import _HISTORY_OFFSETS, enrich
 
     import psycopg
     from psycopg import sql
@@ -51,9 +51,11 @@ def read_task_tables(*, database_template, local_template=None, on_base=None):
                 key_type = sql.SQL(casts[tables[relation][key]])
                 hour_type = sql.SQL(casts[tables[relation][clock]])
                 query += sql.SQL(
-                    " WHERE ({}, {}) IN (SELECT * FROM unnest(%s::{}[], %s::{}[]))"
+                    " WHERE ({}, {}) IN (SELECT k, h - back * interval '1 hour' "
+                    "FROM unnest(%s::{}[], %s::{}[]) AS requested(k,h) "
+                    "CROSS JOIN generate_series(0, %s) AS offsets(back))"
                 ).format(sql.Identifier(key), sql.Identifier(clock), key_type, hour_type)
-                params.extend((key_values, hour_values))
+                params.extend((key_values, hour_values, _HISTORY_OFFSETS.stop - 1))
             elif key is not None:
                 query += sql.SQL(" WHERE {} = ANY(%s)").format(sql.Identifier(key))
                 params.append(values)
@@ -85,5 +87,22 @@ def read_task_tables(*, database_template, local_template=None, on_base=None):
                       file=sys.stderr, flush=True)
                 return None
 
-        report = enrich(train, test, tables, read_aux, excluded=excluded | {"id"})
+        foreign_keys = {}
+        for schema, parent, local, remote in conn.execute("""
+            SELECT ns.nspname, dst.relname,
+                   array_agg(a.attname ORDER BY k.ord), array_agg(b.attname ORDER BY k.ord)
+            FROM pg_catalog.pg_constraint c
+            JOIN pg_catalog.pg_class src ON src.oid = c.conrelid
+            JOIN pg_catalog.pg_namespace sn ON sn.oid = src.relnamespace
+            JOIN pg_catalog.pg_class dst ON dst.oid = c.confrelid
+            JOIN pg_catalog.pg_namespace ns ON ns.oid = dst.relnamespace
+            CROSS JOIN LATERAL unnest(c.conkey, c.confkey) WITH ORDINALITY k(srcnum, dstnum, ord)
+            JOIN pg_catalog.pg_attribute a ON a.attrelid = src.oid AND a.attnum = k.srcnum
+            JOIN pg_catalog.pg_attribute b ON b.attrelid = dst.oid AND b.attnum = k.dstnum
+            WHERE c.contype = 'f' AND (sn.nspname, src.relname) IN ((%s,%s), (%s,%s))
+            GROUP BY c.oid, ns.nspname, dst.relname, src.relname
+        """, (*resolve("train"), *resolve("test"))):
+            foreign_keys.setdefault((schema, parent), set()).add(tuple(zip(local, remote)))
+        report = enrich(train, test, tables, read_aux, excluded=excluded | {"id"},
+                        foreign_keys=foreign_keys)
     return train, test, sample, tables, report

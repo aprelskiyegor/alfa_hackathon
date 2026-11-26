@@ -1,0 +1,22 @@
+{
+  "database": "pilot_0ue4yy_digits",
+  "driver": "psycopg",
+  "roles": {
+    "train": "train",
+    "test": "test",
+    "sample": "sample_submission",
+    "target": "digit"
+  },
+  "id_col": "id",
+  "event_time": null,
+  "joins": [],
+  "train_shape": [
+    1347,
+    63
+  ],
+  "test_shape": [
+    450,
+    62
+  ],
+  "seconds": 0.3
+}

@@ -65,8 +65,10 @@ def choose_split(task, train: pd.DataFrame, test: pd.DataFrame, seed: int = 42, 
     if time_col is not None:
         col, values = time_col
         folds, upper = [], None
-        for _ in range(max(1, n_folds)):
-            threshold = _take_periods(values, upper, valid_frac, n)
+        window_count = max(1, n_folds)
+        window_fraction = min(valid_frac, 0.65 / window_count)
+        for _ in range(window_count):
+            threshold = _take_periods(values, upper, window_fraction, n)
             if threshold is None:
                 break
             valid_mask = ((values >= threshold) & ((values < upper) if upper is not None else True)).to_numpy()
