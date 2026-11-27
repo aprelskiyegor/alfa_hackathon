@@ -23,7 +23,9 @@ import numpy as np
 import pandas as pd
 
 MISSING_TOKENS = {"", "na", "n/a", "n.a.", "nan", "null", "none", "nil", "?", "??", "-", "--", "—", "–", ".",
-                  "missing", "#n/a", "#na", "#value!", "#div/0!", "#ref!", "undefined", "not available"}
+                  "missing", "#n/a", "#na", "#value!", "#div/0!", "#ref!", "undefined", "not available",
+                  # русские заглушки: «н/д» в 5% строк не давало распознать числовую колонку (доход «15 833,7»)
+                  "н/д", "нд", "н.д.", "н/a", "нет данных", "не указано", "неизвестно", "пусто", "-нет-"}  # «нет» не трогаем: это значение да/нет
 SENTINELS = [-1, -9, -99, -999, -9999, -99999, 99, 999, 9999, 99999, 999999, 9999999]
 _CURRENCY = re.compile(r"[\s $€£₽¥]|руб\.?$|rub$|usd$", re.IGNORECASE)
 _THOUSANDS = re.compile(r"^[-+]?\d{1,3}(,\d{3})+(\.\d+)?$")

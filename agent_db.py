@@ -484,7 +484,7 @@ class FeatureBuilder:
                     break
         for col in dim.columns:
             base_col = alias.get(col, col)
-            if col == d_time or base_col not in self.full.columns or base_col in self.protected:
+            if col == d_time or base_col not in self.full.columns:
                 continue
             if _is_dt(dim[col]) or _is_dt(self.full[base_col]):
                 continue
@@ -643,6 +643,11 @@ class FeatureBuilder:
                 for c in lag_src:
                     work[f"__lag{k}_{c}"] = shifted[c].to_numpy()
                     roll_cols.append((f"__lag{k}_{c}", f"{c}__lag{k}"))
+        gaps = work.groupby(tmp, sort=False)[d_time].diff().dropna() if tmp else work[d_time].diff().dropna()
+        regular = bool(len(gaps)) and float((gaps == step).mean()) > 0.5  # почасовой ряд: счётчик = прокси времени
+        if tmp and not interval and not regular:  # сколько записей сущности было к моменту события (тикеты, визиты)
+            work["__count_to_date"] = work.groupby(tmp, sort=False).cumcount().astype(float) + 1
+            roll_cols.append(("__count_to_date", "count_to_date"))
         work["__meas_time"] = work[d_time]
         left = pd.DataFrame({"__row": np.arange(len(self.full)), "__t": self.full[self.event_time]})
         for t, b in zip(tmp, base_keys):
