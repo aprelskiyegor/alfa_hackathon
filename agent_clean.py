@@ -176,6 +176,10 @@ def clean_values(train: pd.DataFrame, test: pd.DataFrame, id_col, target, numeri
     train.reset_index(drop=True, inplace=True)
     if report["target"].get("text_to_int"):
         train[target] = train[target].astype("int64")
+    elif pd.api.types.is_float_dtype(train[target]) and len(train) and np.allclose(train[target], np.round(train[target])) \
+            and train[target].nunique() <= 30:
+        # Метки классов, прочитанные как float (пустые таргеты в CSV, bool из БД): иначе в ответе «1.0» вместо «1»
+        train[target] = train[target].round().astype("int64")
 
     # --- только отчёт ---
     feats = [c for c in cols if c in train.columns]

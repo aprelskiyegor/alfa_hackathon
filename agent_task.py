@@ -58,27 +58,27 @@ def _metric_from_text(text: str, task_type: str, n_classes: int) -> str:
     lower = text.lower()
     patterns = [
         ("rmsle", r"rmsle|root mean squared log"),
-        ("rmse", r"\brmse\b|root mean squared error"),
+        ("rmse", r"\brmse\b|root mean squared error|корень из средн|среднеквадрат\w*\s+(отклонен|ошибк)|средн\w*\s+квадрат\w*\s+ошибк"),
         ("smape", r"\bsmape\b|symmetric[\s_-]*mean[\s_-]*absolute[\s_-]*percentage"),
         ("wape", r"\bwape\b|weighted[\s_-]*absolute[\s_-]*percentage"),
         ("medae", r"\bmedae\b|median[\s_-]*absolute[\s_-]*error"),
-        ("mape", r"\bmape\b|mean[\s_-]*absolute[\s_-]*percentage"),
+        ("mape", r"\bmape\b|mean[\s_-]*absolute[\s_-]*percentage|средн\w*\s+абсолютн\w*\s+процентн"),
         ("mse", r"\bmse\b|(?<!root )mean[\s_-]*squared[\s_-]*error"),
-        ("mae", r"\bmae\b|mean absolute error"),
-        ("r2", r"\br2\b|r²|r\^2"),
-        ("macro_f1", r"macro[\s_-]*f1|f1[\s_-]*macro|average=[\"']macro"),
+        ("mae", r"\bmae\b|mean absolute error|средн\w*\s+абсолютн\w*\s+(ошибк|отклонен)"),
+        ("r2", r"\br2\b|r²|r\^2|детерминац"),
+        ("macro_f1", r"macro[\s_-]*f1|f1[\s_-]*macro|average=[\"']macro|макро[\s_-]*f1|f1[\s_-]*макро"),
         ("weighted_f1", r"weighted[\s_-]*f1|f1[\s_-]*weighted"),
         # До roc_auc: в «Average Precision (PR-AUC)» есть «AUC», и раньше выбиралась ROC-AUC.
         ("average_precision", r"average[\s_-]*precision|pr[\s_-]*auc|precision[\s_-]*recall[\s_-]*auc|\bap\b"),
-        ("roc_auc", r"roc[\s_-]*auc|(?<!pr-)(?<!pr_)(?<!pr )(?<!pr)\bauc\b|gini"),
-        ("log_loss", r"log[\s_-]*loss|logloss|cross[\s_-]*entropy"),
-        ("balanced_accuracy", r"balanced[\s_-]*accuracy"),
+        ("roc_auc", r"roc[\s_-]*auc|(?<!pr-)(?<!pr_)(?<!pr )(?<!pr)\bauc\b|gini|джини|\broc\b"),
+        ("log_loss", r"log[\s_-]*loss|logloss|cross[\s_-]*entropy|логлосс|логарифмическ\w*\s+(функци\w*\s+)?потер|кросс[\s-]*энтроп"),
+        ("balanced_accuracy", r"balanced[\s_-]*accuracy|сбалансированн\w*\s+(точност|accuracy)"),
         ("mcc", r"\bmcc\b|matthews"),
-        ("cohen_kappa", r"kappa"),
+        ("cohen_kappa", r"kappa|каппа|\bqwk\b"),
         ("recall", r"\brecall\b|полнот"),
         ("precision", r"(?<!average )(?<!average_)\bprecision\b(?![\s_-]*recall)"),
-        ("accuracy", r"\baccuracy\b|точност"),
-        ("f1", r"\bf1\b"),
+        ("accuracy", r"\baccuracy\b|точност|доля правильн"),
+        ("f1", r"\bf1\b|f[\s_-]*мер|f1[\s_-]*score"),
     ]
     # Приоритет — строки про «основную метрику» / «метрику оценки».
     lines = [l for l in lower.splitlines() if "основн" in l or "метрик" in l or "metric" in l]
@@ -92,12 +92,23 @@ def _metric_from_text(text: str, task_type: str, n_classes: int) -> str:
                 if (METRICS[name].task_type == task_type)]
         if hits:
             name = min(hits)[1]
-            if name == "f1" and (n_classes > 2 or re.search(r"average\s*=\s*[\"']?macro|macro", scope)):
+            if name == "f1" and (n_classes > 2 or re.search(r"average\s*=\s*[\"']?macro|macro|макро", scope)):
                 name = "macro_f1"  # «f1_score(..., average='macro')» — macro даже при двух классах
             return name
+    return None  # метрика не названа: выбор по умолчанию — в discover (там видно sample_submission)
+
+
+def _default_metric(text: str, task_type: str, n_classes: int, sample_proba: bool) -> str:
+    """Метрика не названа нигде (нет task.md, только БД). Бинарная задача: вероятность — только если о ней
+    сказано или в sample дробные значения; иначе метки. Вероятности при метрике по меткам (accuracy/F1) дают
+    ошибку проверки или 0, а метки при ROC-AUC — лишь меньший AUC."""
     if task_type == "regression":
         return "rmse"
-    return "macro_f1" if n_classes > 2 else "roc_auc"
+    if n_classes > 2:
+        return "macro_f1"
+    if sample_proba or re.search(r"вероятн|probab", text.lower()):
+        return "roc_auc"
+    return "macro_f1"
 
 
 def _positive_class(text: str, classes: list, y: pd.Series):
@@ -160,8 +171,9 @@ def _clean_columns(train: pd.DataFrame, test: pd.DataFrame, skip: set, dictionar
     на двоеточии в имени («special JSON characters»), а пользы от колонки без значений нет.
     id и target не трогаем — их имена нужны в submission. Возвращает {старое имя: новое}.
     """
-    empty = [c for c in train.columns if c not in skip and c in test.columns
-             and train[c].isna().all() and test[c].isna().all()]
+    # Пустая в test колонка тоже бесполезна и вредна: модель опирается на неё в train, а в test у всех строк
+    # пропуск — прогноз уходит в ветку «нет значения», которой на обучении почти не было.
+    empty = [c for c in train.columns if c not in skip and c in test.columns and test[c].isna().all()]
     train.drop(columns=empty, inplace=True)
     test.drop(columns=empty, inplace=True)
     renames, used = {}, set(train.columns) | set(test.columns)
@@ -257,8 +269,9 @@ def discover(task_path: Path) -> tuple[Task, pd.DataFrame, pd.DataFrame]:
 
     sample_cols = list(pd.read_csv(sample_path, nrows=5).columns) if sample_path else []
     id_col = None
-    if sample_cols and sample_cols[0] in test.columns:
-        id_col = sample_cols[0]
+    in_test = [c for c in sample_cols if c in test.columns]
+    if in_test:  # первая колонка sample, которая есть в test: sample бывает [target, id, ...]
+        id_col = in_test[0]
     elif "id" in test.columns:
         id_col = "id"
     for name, info in dictionary.items():
@@ -277,7 +290,7 @@ def discover(task_path: Path) -> tuple[Task, pd.DataFrame, pd.DataFrame]:
                     pass
 
     candidates = [c for c in train.columns if c not in test.columns and c != id_col]
-    target = next((c for c in sample_cols[1:] if c in candidates), None)
+    target = next((c for c in sample_cols if c in candidates), None)
     if target is None:
         target = next((n for n, i in dictionary.items() if str(i.get("role", "")).lower() == "target" and n in train.columns), None)
     if target is None:
@@ -320,7 +333,9 @@ def discover(task_path: Path) -> tuple[Task, pd.DataFrame, pd.DataFrame]:
     if len(classes) == 2:
         positive = _positive_class(text, classes, y)
         classes = [c for c in classes if c != positive] + [positive]  # положительный — classes[1]
-    metric = normalize_metric(_metric_from_text(text, task_type, len(classes)))
+    named = _metric_from_text(text, task_type, len(classes))
+    metric = normalize_metric(named or _default_metric(text, task_type, len(classes),
+                                                       _sample_is_probability(sample_path, target)))
 
     output_mode = "label"
     if task_type == "classification":

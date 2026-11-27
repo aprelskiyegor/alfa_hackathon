@@ -831,10 +831,13 @@ class Agent:
         t = self.task
         columns = list(pd.read_csv(t.sample_path, nrows=0).columns) if t.sample_path else [t.id_col, t.target]
         ids = self.test[t.id_col].to_numpy() if t.id_col else np.arange(len(self.test))
+        # Колонки — по именам, а не по позициям: sample бывает [target, id] или с лишними колонками.
+        id_name = t.id_col if t.id_col in columns else columns[0]
+        rest = [c for c in columns if c != id_name]
         if t.output_mode == "proba_multi":
             proba = np.asarray(pred, float)
             by_name = {str(c): j for j, c in enumerate(t.classes)}
-            out = pd.DataFrame({columns[0]: ids, **{c: proba[:, by_name[str(c)]] for c in columns[1:]}})
+            out = pd.DataFrame({id_name: ids, **{c: proba[:, by_name[str(c)]] for c in rest if str(c) in by_name}})
         else:
             if t.task_type == "regression":
                 # Жёсткий клип к [min, max] train портил экстраполяцию линейной модели: одна точка test за
@@ -850,10 +853,21 @@ class Agent:
                 values = np.asarray(t.classes, dtype=object)[(np.asarray(pred)[:, 1] >= self.threshold).astype(int)]
             else:
                 values = np.asarray(t.classes, dtype=object)[np.argmax(pred, axis=1)]
-            out = pd.DataFrame({columns[0]: ids, columns[1]: values})
+            target_name = t.target if t.target in rest else (rest[0] if rest else t.target)
+            out = pd.DataFrame({id_name: ids, target_name: values})
         if len(out) != len(self.test) or out.isna().any().any():
             raise ValueError("некорректные предсказания для submission")
-        out = self._sample_order(out, columns[0])
+        out = self._sample_order(out, id_name)
+        extra = [c for c in columns if c not in out.columns]
+        if extra:  # лишние колонки sample (комментарий, вес) — как в sample, порядок колонок — как в sample
+            try:
+                sample = pd.read_csv(t.sample_path, usecols=[id_name] + extra, dtype=str, keep_default_na=False)
+                same = len(sample) == len(out) and (sample[id_name].to_numpy() == out[id_name].astype(str).to_numpy()).all()
+            except Exception:  # noqa: BLE001
+                same = False
+            for c in extra:
+                out[c] = sample[c].to_numpy() if same else ""
+        out = out[[c for c in columns if c in out.columns] + [c for c in out.columns if c not in columns]]
         tmp = self.submission_path.with_suffix(".tmp")
         out.to_csv(tmp, index=False)
         os.replace(tmp, self.submission_path)

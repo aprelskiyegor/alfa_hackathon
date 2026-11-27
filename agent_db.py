@@ -348,13 +348,34 @@ def identify_roles(tables: list[Table]) -> dict:
     sample = named(lambda n: "sample" in n or "submission" in n)
     train = named(lambda n: "train" in n and "sample" not in n)
     test = named(lambda n: "test" in n and "train" not in n and "sample" not in n and "submission" not in n)
-    pick = lambda items, exact: (sorted(items, key=lambda t: (_norm_name(t.name) != exact, len(t.name))) or [None])[0]
+    hint = re.compile(r"label|target|answer|truth", re.I)  # train_labels — таблица ответов, а не признаков
+    pick = lambda items, exact: (sorted(items, key=lambda t: (_norm_name(t.name) != exact, bool(hint.search(t.name)),  # noqa: E731
+                                                              len(t.name))) or [None])[0]
     train_t, test_t, sample_t = pick(train, "train"), pick(test, "test"), pick(sample, "samplesubmission")
 
     def compatible(a, b):
-        return a is not None and b is not None and set(by[b]) < set(by[a])
+        """test = train без таргета; в test может быть лишь своя колонка-ID (id есть только в test)."""
+        if a is None or b is None:
+            return False
+        only_test = set(by[b]) - set(by[a])
+        return (bool(set(by[a]) - set(by[b])) and len(set(by[a]) & set(by[b])) >= 1 and len(only_test) <= 1
+                and all(_looks_like_key(c) for c in only_test))
 
-    if not compatible(train_t, test_t):
+    labels_t = None
+    if train_t is not None and test_t is not None and set(by[train_t]) == set(by[test_t]):
+        # Таргет отдельной таблицей: train(id, признаки) + train_labels(id, target) + test(id, признаки).
+        # Раньше это падало («не нашёл пару») — и ответа не было вовсе.
+        found = []
+        for t in tables:
+            if t in (train_t, test_t, sample_t):
+                continue
+            shared, own = set(by[t]) & set(by[train_t]), set(by[t]) - set(by[train_t])
+            if shared and len(own) == 1 and len(by[t]) <= 4:
+                hinted = re.search(r"label|target|answer|truth|train|метк|таргет|ответ", t.name, re.I) is not None
+                found.append((not hinted, len(by[t]), t))
+        if found:
+            labels_t = sorted(found, key=lambda f: f[:2])[0][2]
+    if labels_t is None and not compatible(train_t, test_t):
         # Имена не помогли — ищем по структуре: test = train без одной-двух колонок.
         best = None
         for a in tables:
@@ -362,18 +383,27 @@ def identify_roles(tables: list[Table]) -> dict:
                 if a is b or len(by[b]) < 2:
                     continue
                 extra = set(by[a]) - set(by[b])
-                if set(by[b]) < set(by[a]) and 1 <= len(extra) <= 2:
+                if compatible(a, b) and 1 <= len(extra) <= 2 and len(set(by[a]) & set(by[b])) >= 2:
                     key = (len(extra), -len(by[b]))
                     if best is None or key < best[0]:
                         best = (key, a, b)
         if best is None:
             raise ValueError("не нашёл пару таблиц train/test (test = train без таргета)")
         train_t, test_t = best[1], best[2]
+    if labels_t is not None:
+        by[train_t] = by[train_t] + [c for c in by[labels_t] if c not in by[train_t]]
     extra = [c for c in by[train_t] if c not in by[test_t]]
+    # Несколько частей train (train_2024 + train_2025) / test с теми же колонками: раньше бралась одна часть,
+    # а остальные шли «справочником» (или вторая часть train становилась sample — ответ по чужим id).
+    same = lambda t, ref: set(c for c, _ in t.columns) == set(c for c, _ in ref.columns)  # noqa: E731
+    base = {train_t, test_t, labels_t}
+    train_parts = [t for t in tables if t not in base and "train" in _norm_name(t.name) and same(t, train_t)]
+    test_parts = [t for t in tables if t not in base and t not in train_parts and "test" in _norm_name(t.name)
+                  and same(t, test_t)]
     if sample_t is None or not (set(by[sample_t]) & set(by[test_t])):
         sample_t = None
         for t in tables:
-            if t in (train_t, test_t):
+            if t in base or t in train_parts or t in test_parts:
                 continue
             cols = set(by[t])
             shared, own = cols & set(by[test_t]), cols - set(by[test_t])
@@ -387,7 +417,10 @@ def identify_roles(tables: list[Table]) -> dict:
             target = in_sample[0]
     if target is None and len(extra) == 1:
         target = extra[0]
-    return {"train": train_t, "test": test_t, "sample": sample_t, "target": target}
+    train_parts = [t for t in train_parts if t is not sample_t]
+    test_parts = [t for t in test_parts if t is not sample_t]
+    return {"train": train_t, "test": test_t, "sample": sample_t, "target": target, "labels": labels_t,
+            "train_parts": train_parts, "test_parts": test_parts}
 
 
 # ======================================================================================
@@ -956,7 +989,10 @@ def prepare(task_path: Path | None, workdir: Path, cli: dict | None = None, log=
         _log("таблицы: " + ", ".join(f"{t.name}({len(t.columns)} кол.)" for t in tables), log)
         roles = identify_roles(tables)
         _log(f"роли: train={roles['train'].name}, test={roles['test'].name}, "
-             f"sample={roles['sample'].name if roles['sample'] else None}, target={roles['target']}", log)
+             f"sample={roles['sample'].name if roles['sample'] else None}, target={roles['target']}"
+             + (f", ответы={roles['labels'].name}" if roles.get("labels") else "")
+             + (f", ещё train={[t.name for t in roles['train_parts']]}" if roles.get("train_parts") else "")
+             + (f", ещё test={[t.name for t in roles['test_parts']]}" if roles.get("test_parts") else ""), log)
         description = _description(task_path, conn, tables)
         comments = column_comments(conn)
         frames = {}
@@ -973,9 +1009,24 @@ def prepare(task_path: Path | None, workdir: Path, cli: dict | None = None, log=
     target = roles["target"]
     if target is None:
         raise ValueError("не удалось определить таргет: train содержит несколько лишних колонок")
+    if roles.get("train_parts"):
+        train = pd.concat([train] + [frames[t.name][train.columns] for t in roles["train_parts"]], ignore_index=True)
+        _log(f"train собран из частей: {[roles['train'].name] + [t.name for t in roles['train_parts']]} -> {len(train)} строк", log)
+    if roles.get("labels") is not None:
+        labels = frames[roles["labels"].name]
+        keys = [c for c in labels.columns if c in train.columns]
+        lab = labels.assign(**{f"__k{i}": _norm_key(labels[k]) for i, k in enumerate(keys)})
+        lab = lab.dropna(subset=[target]).drop_duplicates(subset=[f"__k{i}" for i in range(len(keys))], keep="last")
+        left = train.assign(**{f"__k{i}": _norm_key(train[k]) for i, k in enumerate(keys)})
+        merged = left.merge(lab[[f"__k{i}" for i in range(len(keys))] + [target]], how="inner",
+                            on=[f"__k{i}" for i in range(len(keys))])
+        if len(merged) < 10:
+            raise ValueError(f"таблица ответов {roles['labels'].name} не совпала с train по {keys}")
+        train = merged.drop(columns=[f"__k{i}" for i in range(len(keys))]).reset_index(drop=True)
+        _log(f"таргет {target} взят из {roles['labels'].name} по {keys}: {len(train)} строк train с ответом", log)
     id_col = None
-    if sample is not None and sample.columns[0] in test.columns:
-        id_col = sample.columns[0]
+    if sample is not None:  # id — первая колонка sample, которая есть в test (sample может быть [target, id, ...])
+        id_col = next((c for c in sample.columns if c in test.columns and c != target), None)
     if id_col is None:
         id_col = next((c for c in test.columns if _looks_like_key(c) and test[c].is_unique), None)
     if id_col is None:  # в test нет ID: нумеруем строки по порядку test (иначе KeyError и 0 баллов)
@@ -985,6 +1036,23 @@ def prepare(task_path: Path | None, workdir: Path, cli: dict | None = None, log=
         test = test.copy()
         test.insert(0, id_col, np.arange(len(test)))
         _log(f"в test нет колонки-идентификатора — ответ нумеруется по порядку строк ({id_col})", log)
+    if id_col not in train.columns:  # ID есть только в test: в train — служебный, чтобы колонка дошла до test.csv
+        train = train.copy()
+        train[id_col] = -np.arange(1, len(train) + 1)
+        _log(f"{id_col} есть только в test — в train служебные значения (не признак)", log)
+    if sample is not None and id_col in sample.columns and id_col in test.columns:
+        # Строки ответа — ровно строки sample: test может лежать частями (test_public + test_private)
+        # или содержать лишние строки. Иначе число строк сабмита не совпало бы с sample.
+        want = set(_norm_key(sample[id_col]).dropna())
+        pool = test
+        if roles.get("test_parts") and not want <= set(_norm_key(test[id_col]).dropna()):
+            pool = pd.concat([test] + [frames[t.name][test.columns] for t in roles["test_parts"]], ignore_index=True)
+        key = _norm_key(pool[id_col])
+        if want and want <= set(key.dropna()) and (len(pool) != len(test) or len(want) < len(test)):
+            pool = pool[key.isin(want).to_numpy()]
+            pool = pool[~_norm_key(pool[id_col]).duplicated().to_numpy()].reset_index(drop=True)
+            _log(f"test приведён к строкам sample: {len(test)} -> {len(pool)} строк", log)
+            test = pool
     if sample is None:
         sample = pd.DataFrame({id_col: test[id_col], target: 0})
     holdout = os.getenv("AGENT_DEV_HOLDOUT")
@@ -1009,8 +1077,9 @@ def prepare(task_path: Path | None, workdir: Path, cli: dict | None = None, log=
     full = pd.concat([train[features], test[features]], ignore_index=True)
     builder = FeatureBuilder(full, protected={id_col} if id_col else set(), log=log)
     _log(f"время события: {builder.event_time}", log)
-    dims = {name: frame for name, frame in frames.items()
-            if name not in {roles["train"].name, roles["test"].name, roles["sample"].name if roles["sample"] else None}}
+    role_tables = [roles["train"], roles["test"], roles["sample"], roles.get("labels")] + \
+        list(roles.get("train_parts") or []) + list(roles.get("test_parts") or [])
+    dims = {name: frame for name, frame in frames.items() if name not in {t.name for t in role_tables if t is not None}}
     for name, frame in list(dims.items()):  # таблица-словарь (column, description, ...) — описания, а не данные
         low = {str(c).lower(): c for c in frame.columns}
         col_key = next((low[k] for k in ("column", "column_name", "feature", "field", "attribute") if k in low), None)
@@ -1096,7 +1165,8 @@ def prepare(task_path: Path | None, workdir: Path, cli: dict | None = None, log=
                        "\n\nДанные выгружены агентом из PostgreSQL: train.csv, test.csv, sample_submission.csv, "
                        "data_dictionary.csv.\n", encoding="utf-8")
     report = {"database": dbname, "driver": conn.kind,
-              "roles": {k: (v.name if isinstance(v, Table) else v) for k, v in roles.items()},
+              "roles": {k: (v.name if isinstance(v, Table) else [x.name for x in v] if isinstance(v, list) else v)
+                        for k, v in roles.items()},
               "id_col": id_col, "event_time": builder.event_time, "joins": builder.report,
               "train_shape": list(out_train.shape), "test_shape": list(out_test.shape),
               "seconds": round(time.time() - t0, 1)}
@@ -1154,7 +1224,7 @@ def _write_constant(sample: pd.DataFrame, train: pd.DataFrame, target: str, path
         return
     y = train[target]
     out = sample.copy()
-    col = out.columns[1]
+    col = target if target in out.columns else out.columns[1]  # sample может быть [target, id, ...]
     numeric = pd.to_numeric(y, errors="coerce")
     wants_proba = bool(re.search(r"вероятн|probab|auc|average[\s_-]*precision|log[\s_-]*loss", description, re.I))
     if numeric.notna().mean() > 0.99:
