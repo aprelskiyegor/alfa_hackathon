@@ -645,6 +645,16 @@ class Agent:
         ok = [h for h in self.history if h["status"] == "ok" and h["id"] in self.fold_preds]
         ok.sort(key=lambda h: h["score"], reverse=maximize)
         candidates = [h["id"] for h in ok[:max_candidates]]
+        # Плюс лучшая модель КАЖДОГО семейства (находка Олега): топ-10 по скору бывает целиком из вариантов одного
+        # семейства (десяток Lasso), и смесь линейной модели с бустингом не проверялась вовсе. Лишний кандидат
+        # безопасен: ансамбль принимается, только если выигрывает на невиденных фолдах.
+        families = set()
+        for h in ok:
+            family = (h.get("spec") or {}).get("family")
+            if family not in families:
+                families.add(family)
+                if h["id"] not in candidates:
+                    candidates.append(h["id"])
         n_folds = len(self.split["folds"])
         if len(candidates) < 2:
             return [self.best["id"]]

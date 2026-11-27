@@ -1109,12 +1109,25 @@ def _make_holdout(train, test, target, id_col, spec, workdir, log=None):
     """Локальная проверка без отправок: отрезаем от train последний по времени кусок такого же размера,
     как настоящий test (или долю spec, например 0.2), и прячем его ответы. Настоящий test не используется."""
     time_col = _event_time(train, {id_col, target})
+    window = str(spec).split(":", 1)[1] if str(spec).startswith("window:") else None
     try:
         share = float(spec)
     except ValueError:
         share = len(test) / max(len(train) + len(test), 1)
     share = min(max(share, 0.05), 0.5)
-    if time_col is not None:
+    if window and time_col is not None:
+        # Второй скрытый кусок под сезон test: window:2024-07-01:2025-01-01 — train строго раньше начала окна,
+        # скрытый test — внутри окна, всё после окна выбрасывается (как будто будущего ещё нет).
+        parts = window.split(":", 1) if window.count(":") == 1 else [window[:10], window[11:]]
+        start = pd.Timestamp(parts[0])
+        end = pd.Timestamp(parts[1]) if len(parts) > 1 and parts[1] else pd.Timestamp.max
+        t = pd.to_datetime(train[time_col], errors="coerce")
+        is_test = ((t >= start) & (t < end)).to_numpy()
+        keep = (t < start).to_numpy() | is_test
+        train = train.loc[keep].reset_index(drop=True)
+        is_test = is_test[keep]
+        how = f"окно {time_col} ∈ [{start}, {end})"
+    elif time_col is not None:
         order = train[time_col].sort_values(kind="stable").index
         cut_at = train.loc[order[int(len(order) * (1 - share))], time_col]
         is_test = (train[time_col] >= cut_at).to_numpy()

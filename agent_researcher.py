@@ -445,6 +445,12 @@ class OfflineResearcher:
         """
         best = (state.get("best") or {}).get("spec") or {}
         rng = np.random.default_rng(len(state.get("seen_specs", ())) + 7)
+        # Лучшие параметры КАЖДОГО семейства: тюнинг второго семейства шёл от дефолтов, а не от его лучшей точки,
+        # и к финалу у ансамбля не было сильного бустинга в пару к линейной модели (и наоборот).
+        family_best: dict[str, dict] = {}
+        done = [h for h in state.get("history", []) if h.get("status") == "ok" and h.get("spec") and h.get("score") is not None]
+        for h in sorted(done, key=lambda h: h["score"], reverse=bool(getattr(self.task, "maximize", False))):
+            family_best.setdefault(h["spec"].get("family"), h["spec"].get("params") or {})
         moves = []
         for i in range(n):
             family = best.get("family", "lightgbm") if i % 2 == 0 else str(rng.choice(list(self.SPACE)))
@@ -456,6 +462,8 @@ class OfflineResearcher:
             spec = {"extends_best": True, "family": family, "params": params}
             if family == best.get("family"):
                 spec["params"] = {**best.get("params", {}), **params}
+            elif family in family_best:
+                spec["params"] = {**family_best[family], **params}
             moves.append((f"тюнинг {family}: {params}", spec, False))
         return moves
 

@@ -25,7 +25,8 @@ ARGS=()
 [ -n "$BUDGET" ] && ARGS+=(--time-budget "$BUDGET")
 [ "${OFFLINE:-0}" = "1" ] && ARGS+=(--offline)
 [ -n "${NJOBS:-}" ] && ARGS+=(--n-jobs "$NJOBS")   # два прогона параллельно на 8 CPU: NJOBS=4
-if [ "$MODE" = "holdout" ]; then export AGENT_DEV_HOLDOUT=auto; else unset AGENT_DEV_HOLDOUT; fi
+# Второй скрытый кусок под сезон test: AGENT_DEV_HOLDOUT=window:2024-07-01:2025-01-01 bash scripts/server_run.sh ...
+if [ "$MODE" = "holdout" ]; then export AGENT_DEV_HOLDOUT="${AGENT_DEV_HOLDOUT:-auto}"; else unset AGENT_DEV_HOLDOUT; fi
 echo "прогон: $RUN (режим $MODE, python $PY)"
 nohup "$PY" "$ROOT/solution.py" "${ARGS[@]}" > report.json 2> log.txt &
 echo "PID $! — лог: tail -f $RUN/log.txt"
