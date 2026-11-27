@@ -65,6 +65,35 @@ def _take_periods(values: pd.Series, upper, share: float, n: int):
     return counts.index[idx]
 
 
+def _new_entity_column(task, train: pd.DataFrame, test: pd.DataFrame):
+    """Столбец-сущность, которая повторяется в train (≥ 3 строки на значение в среднем), а в test почти вся новая
+    (< 5% строк test со значением из train). Возвращает (имя, группы train) или None."""
+    if os.getenv("AGENT_GROUP_CV", "1") == "0":
+        return None
+    n = len(train)
+    best = None
+    for col in task.feature_cols:
+        if col == task.id_col or col.endswith(("__ts_days", "__year", "__month", "__day", "__dow", "__hour")):
+            continue
+        s = train[col]
+        if pd.api.types.is_float_dtype(s) and not np.allclose(s.dropna().head(5000), np.round(s.dropna().head(5000))):
+            continue
+        nunique = s.nunique(dropna=True)
+        if not (20 <= nunique <= n / 3) or s.isna().mean() > 0.05:
+            continue
+        seen = set(s.dropna().astype(str))
+        t = test[col].dropna().astype(str)
+        if len(t) < 0.5 * len(test) or t.isin(seen).mean() >= 0.05 or t.nunique() < 5:
+            continue
+        reps = n / nunique
+        if best is None or reps > best[0]:
+            best = (reps, col)
+    if best is None:
+        return None
+    col = best[1]
+    return col, train[col].astype(str).fillna("__nan__").to_numpy()
+
+
 def choose_split(task, train: pd.DataFrame, test: pd.DataFrame, seed: int = 42, valid_frac: float = 0.2,
                  n_folds: int = 2) -> dict:
     """Несколько фолдов: оценка по одному сплиту слишком шумная, чтобы различать гипотезы.
@@ -93,6 +122,20 @@ def choose_split(task, train: pd.DataFrame, test: pd.DataFrame, seed: int = 42, 
             return {"kind": "time", "column": col, "folds": folds, "fit_idx": folds[0][0], "valid_idx": folds[0][1],
                     "note": (f"test целиком позже train по '{col}' (test.min > train.max) — валидация «обучение на прошлом, "
                              f"проверка на следующем периоде», {len(folds)} фолд(а) ({periods}); случайный holdout был бы слишком оптимистичен")}
+    group = _new_entity_column(task, train, test)
+    if group is not None:
+        # Сущности test (пациенты, магазины, устройства) в train не встречаются: случайный holdout кладёт строки
+        # одной сущности и в fit, и в valid — оценка оптимистична и награждает запоминание сущности.
+        from sklearn.model_selection import GroupShuffleSplit
+
+        col, groups = group
+        k = 5 if n < 10000 else max(1, n_folds)
+        splitter = GroupShuffleSplit(n_splits=k, test_size=0.2, random_state=seed)
+        folds = [(np.sort(a), np.sort(b)) for a, b in splitter.split(idx, groups=groups)]
+        return {"kind": f"group_holdout_x{k}", "column": None, "group_column": col, "folds": folds,
+                "fit_idx": folds[0][0], "valid_idx": folds[0][1],
+                "note": f"group_holdout_x{k}: значения '{col}' повторяются в train, но в test почти все новые — "
+                        "валидация по группам (сущности valid не встречаются в fit), как и в test"}
     small = os.getenv("AGENT_SMALL_DATA_CV", "1") != "0" and n < 10000
     if small:
         # Маленькие данные: holdout 20% — это ~100 строк, разница моделей тонет в шуме (на 455 строках

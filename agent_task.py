@@ -74,7 +74,8 @@ def _metric_from_text(text: str, task_type: str, n_classes: int) -> str:
         ("log_loss", r"log[\s_-]*loss|logloss|cross[\s_-]*entropy|логлосс|логарифмическ\w*\s+(функци\w*\s+)?потер|кросс[\s-]*энтроп"),
         ("balanced_accuracy", r"balanced[\s_-]*accuracy|сбалансированн\w*\s+(точност|accuracy)"),
         ("mcc", r"\bmcc\b|matthews"),
-        ("cohen_kappa", r"kappa|каппа|\bqwk\b"),
+        ("qwk", r"quadratic[\s_-]*weighted[\s_-]*kappa|\bqwk\b|weights\s*=\s*[\"']?quadratic|квадратичн\w*\s+(взвешенн\w*\s+)?капп"),
+        ("cohen_kappa", r"kappa|каппа"),
         ("recall", r"\brecall\b|полнот"),
         ("precision", r"(?<!average )(?<!average_)\bprecision\b(?![\s_-]*recall)"),
         ("accuracy", r"\baccuracy\b|точност|доля правильн"),
@@ -89,7 +90,7 @@ def _metric_from_text(text: str, task_type: str, n_classes: int) -> str:
             if m:
                 hits.append((m.start(), name))
         hits = [(pos, name) for pos, name in hits
-                if (METRICS[name].task_type == task_type)]
+                if METRICS[name].task_type == task_type]
         if hits:
             name = min(hits)[1]
             if name == "f1" and (n_classes > 2 or re.search(r"average\s*=\s*[\"']?macro|macro|макро", scope)):
@@ -239,11 +240,36 @@ def _expand_text(train: pd.DataFrame, test: pd.DataFrame, skip: set, top_words: 
         counts = pd.Series([t for row in tokens for t in set(row)]).value_counts()
         # При равной частоте — по алфавиту: порядок из set зависит от запуска, и CatBoost давал разный скор.
         ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
-        vocab = [w for w, k in ranked if k >= max(5, 0.005 * len(both))][:top_words]
+        # Самые частые слова — обычно служебные (цвета, «для», размеры): 50 самых частых при пороге 0.5% строк
+        # отбрасывали слова, которые и различают классы (синтетика «категория товара»: Macro F1 0.504 -> 0.886,
+        # TF-IDF + логрегрессия 0.864). Словарь шире на небольших данных, слова почти из всех строк — не признак.
+        n_docs = len(both)
+        limit = int(np.clip(4e6 / max(n_docs, 1), top_words, 200))
+        vocab = [w for w, k in ranked if max(5, 0.001 * n_docs) <= k <= 0.5 * n_docs][:limit]
         feats = {f"{c}__len": both.str.len(), f"{c}__words": tokens.str.len()}
+        sets = tokens.apply(set)
         for i, w in enumerate(vocab):
             safe = re.sub(r"\W", "_", w)[:20] or f"t{i}"
-            feats[f"{c}__w_{safe}"] = tokens.apply(lambda row, w=w: row.count(w))
+            name = f"{c}__w_{safe}"
+            while name in feats:
+                name += "_"
+            feats[name] = (tokens.apply(lambda row, w=w: row.count(w)) if n_docs <= 200_000
+                           else sets.apply(lambda row, w=w: int(w in row)))
+        # Плотное представление всего словаря (без таргета): TF-IDF -> SVD. Ловит слова за пределами top-N.
+        try:
+            from sklearn.decomposition import TruncatedSVD
+            from sklearn.feature_extraction.text import TfidfVectorizer
+
+            if n_docs <= 2_000_000:
+                tfidf = TfidfVectorizer(token_pattern=r"(?u)\b\w+\b", min_df=2, max_features=50000,
+                                        sublinear_tf=True, dtype=np.float32).fit_transform(both)
+                k = min(16, tfidf.shape[1] - 1)
+                if k >= 2:
+                    comps = TruncatedSVD(n_components=k, random_state=0).fit_transform(tfidf)
+                    for j in range(k):
+                        feats[f"{c}__svd{j}"] = comps[:, j]
+        except Exception:  # noqa: BLE001 — это добавка, без неё признаки слов всё равно есть
+            pass
         block = pd.DataFrame(feats)
         n = len(train)
         for frame, part in ((train, block.iloc[:n]), (test, block.iloc[n:])):
@@ -319,8 +345,17 @@ def discover(task_path: Path) -> tuple[Task, pd.DataFrame, pd.DataFrame]:
         # значениями (response_time_minutes) ушли бы в классификацию.
         says_reg = bool(re.search(r"\bmae\b|\brmse\b|\bmse\b|rmsle|\bs?mape\b|\bwape\b|\bmedae\b|mean[\s_]absolute|mean[\s_]squared|median[\s_]absolute|\br2\b", lower))
         says_cls = bool(re.search(r"\bf1\b|accuracy|\bauc\b|log[\s_-]*loss|average[\s_-]*precision|precision|\brecall\b|\bmcc\b|matthews|kappa", lower))
+    y_num = pd.to_numeric(y, errors="coerce").dropna() if y.dtype != object else pd.Series(dtype=float)
+    # Названная метрика — самый надёжный признак типа задачи: «класс» в описании признака («класс отеля»,
+    # «класс энергоэффективности») раньше превращал регрессию по RMSE в классификацию с сотнями классов.
+    # Метрика одного типа есть, другого нет — тип задачи по ней; названы обе («точность» + MAE) — как раньше.
+    by_metric = {kind for kind in ("regression", "classification") if _metric_from_text(text, kind, 2) is not None}
     if y.dtype == object or y.dtype == bool or str(y.dtype) == "category":
         task_type = "classification"
+    elif len(y_num) and not np.allclose(y_num, np.round(y_num)):
+        task_type = "regression"  # дробный таргет — не метки классов
+    elif len(by_metric) == 1:
+        task_type = by_metric.pop()
     elif says_reg and not says_cls:
         task_type = "regression"
     elif says_cls and not says_reg:

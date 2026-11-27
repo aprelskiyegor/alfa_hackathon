@@ -36,6 +36,26 @@ def _labels(proba, classes):
     return np.asarray(classes).astype(str)[np.argmax(proba, axis=1)]
 
 
+def _ordinal_labels(proba, classes):
+    """QWK: метка — ближайший класс к ожидаемому значению sum(p_k * k), а не argmax. Квадратичный штраф за
+    дальние ошибки делает «среднюю» оценку выгоднее самой вероятной. Нечисловые классы — argmax."""
+    try:
+        values = np.asarray([float(c) for c in classes])
+    except (TypeError, ValueError):
+        return _labels(proba, classes)
+    expected = np.asarray(proba, float) @ values / np.clip(np.asarray(proba, float).sum(axis=1), 1e-12, None)
+    order = np.argsort(values)
+    pos = np.clip(np.searchsorted(values[order], expected), 1, len(values) - 1)
+    left, right = values[order][pos - 1], values[order][pos]
+    pick = np.where(np.abs(expected - left) <= np.abs(right - expected), order[pos - 1], order[pos])
+    return np.asarray(classes).astype(str)[pick]
+
+
+def decode_labels(metric: str, proba, classes):
+    """Метки из вероятностей — так же, как их видит метрика (общая функция для валидации и submission)."""
+    return _ordinal_labels(proba, classes) if metric == "qwk" else _labels(proba, classes)
+
+
 def _auc(y, proba, classes):
     if len(classes) == 2:
         return float(skm.roc_auc_score(np.asarray(y) == classes[1], proba[:, 1]))
@@ -75,6 +95,8 @@ METRICS = {
                                 lambda y, pr, c: float(skm.balanced_accuracy_score(y, _labels(pr, c)))),
     "mcc": Metric("mcc", "classification", True,
                   lambda y, pr, c: float(skm.matthews_corrcoef(y, _labels(pr, c)))),
+    "qwk": Metric("qwk", "classification", True, lambda y, pr, c: float(skm.cohen_kappa_score(
+        np.asarray(y).astype(str), _ordinal_labels(pr, c), labels=[str(v) for v in c], weights="quadratic"))),
     "cohen_kappa": Metric("cohen_kappa", "classification", True,
                           lambda y, pr, c: float(skm.cohen_kappa_score(y, _labels(pr, c)))),
     "recall": Metric("recall", "classification", True, lambda y, pr, c: float(
@@ -96,7 +118,8 @@ def normalize_metric(name: str) -> str:
     name = str(name).strip().lower().replace("-", "_").replace(" ", "_")
     aliases = {"f1_macro": "macro_f1", "auc": "roc_auc", "logloss": "log_loss", "acc": "accuracy",
                "ap": "average_precision", "pr_auc": "average_precision", "prauc": "average_precision",
-               "average_precision_score": "average_precision", "mean_absolute_error": "mae"}
+               "average_precision_score": "average_precision", "mean_absolute_error": "mae",
+               "quadratic_weighted_kappa": "qwk"}
     name = aliases.get(name, name)
     if name not in METRICS:
         raise ValueError(f"Неизвестная метрика: {name}")

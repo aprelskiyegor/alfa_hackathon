@@ -518,12 +518,18 @@ class Agent:
 
     def research(self) -> None:
         family = self.baseline_family()
-        first = self.run_experiment(f"бейзлайн: {family} с дефолтами и early stopping", {"family": family}, "host")
+        base = {}
+        if self.task.task_type == "regression" and self.task.metric == "rmsle" \
+                and float(pd.to_numeric(self.y, errors="coerce").min()) > -1:
+            # RMSLE — это RMSE в шкале log1p: обучение на log1p-таргете точно соответствует метрике. Раньше
+            # log1p пробовался только при skew > 1, и на умеренно скошенном таргете модель учила не ту величину.
+            base = {"target_transform": "log1p"}
+        first = self.run_experiment(f"бейзлайн: {family} с дефолтами и early stopping", {"family": family, **base}, "host")
         for other in ("catboost", "extratrees", "linear", "xgboost"):
             if first.get("status") == "ok" or not self._can_start_experiment():
                 break
             if other != family:  # бейзлайн упал на этих данных — другое семейство может справиться
-                first = self.run_experiment(f"бейзлайн {family} упал: пробуем {other}", {"family": other}, "host")
+                first = self.run_experiment(f"бейзлайн {family} упал: пробуем {other}", {"family": other, **base}, "host")
         self._strong_phase(first)
         llm_failures = 0  # подряд: разовые сбои за два часа не должны выключать LLM до конца
         llm_retry_at = None
@@ -634,6 +640,15 @@ class Agent:
             current = value
         return chosen
 
+    @staticmethod
+    def _consistent_gain(gains) -> bool:
+        """Выигрыш на невиденных фолдах принимается, если он положителен в среднем И на ≥ 2/3 фолдов (строго > 0).
+
+        Раньше хватало mean > 0: на 2 временных фолдах по 900 строк ансамбль с выигрышем [0.0, 0.0024] и порог
+        0.5008 с [-0.0002, 0.0027] проходили — это шум, на test F1 упал 0.427 -> 0.417 (churn_f1)."""
+        g = np.asarray(gains, float)
+        return bool(len(g)) and float(g.mean()) > 0 and float((g > 0).mean()) >= 2 / 3
+
     def select_ensemble(self, max_candidates: int = 10, max_steps: int = 15) -> list[str]:
         """Ансамбль принимается, если он честно обобщается: отбор на одном фолде, проверка на другом.
 
@@ -670,7 +685,7 @@ class Agent:
         chosen = self._greedy(candidates, None, max_steps)
         single = self._blend_scores([self.best["id"]])
         blend = self._blend_scores(chosen)
-        if len(set(chosen)) < 2 or (gains and np.mean(gains) <= 0):
+        if len(set(chosen)) < 2 or (gains and not self._consistent_gain(gains)):
             self.final_notes.append("Ансамбль не обобщается: выигрыш на невиденных фолдах "
                                     f"{[round(g, 5) for g in gains]} — берём одну модель")
             self.log(self.final_notes[-1])
@@ -734,7 +749,7 @@ class Agent:
                 if b != a:
                     gains.append(metric_at(truth_b, p_b, thr) - metric_at(truth_b, p_b, 0.5))
         thr = float(np.median(chosen))
-        if np.mean(gains) <= 0:
+        if not self._consistent_gain(gains):
             self.log(f"Порог {t.metric} не обобщается (выигрыш на невиденных фолдах {np.round(gains, 4).tolist()}) — оставляем 0.5")
             return None
         self.log(f"Порог {t.metric} для класса {pos}: {thr:.4f} вместо 0.5; выигрыш на невиденных фолдах {np.round(gains, 4).tolist()}")
@@ -852,7 +867,11 @@ class Agent:
             elif getattr(self, "threshold", None) is not None:
                 values = np.asarray(t.classes, dtype=object)[(np.asarray(pred)[:, 1] >= self.threshold).astype(int)]
             else:
-                values = np.asarray(t.classes, dtype=object)[np.argmax(pred, axis=1)]
+                from agent_metrics import decode_labels
+
+                labels = decode_labels(t.metric, np.asarray(pred), [str(c) for c in t.classes])
+                by_str = {str(c): c for c in t.classes}
+                values = np.asarray([by_str[v] for v in labels], dtype=object)
             target_name = t.target if t.target in rest else (rest[0] if rest else t.target)
             out = pd.DataFrame({id_name: ids, target_name: values})
         if len(out) != len(self.test) or out.isna().any().any():
