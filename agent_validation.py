@@ -53,14 +53,16 @@ def _time_like_column(train: pd.DataFrame, test: pd.DataFrame, cols: list[str]) 
 
 
 def _take_periods(values: pd.Series, upper, share: float, n: int):
-    """Самые поздние периоды строго меньше upper, пока не наберём share*n строк."""
-    order = np.sort(values[values < upper].dropna().unique())[::-1] if upper is not None else np.sort(values.dropna().unique())[::-1]
-    threshold = None
-    for v in order:
-        threshold = v
-        if int(((values >= v) & ((values < upper) if upper is not None else True)).sum()) >= share * n:
-            break
-    return threshold
+    """Самые поздние периоды строго меньше upper, пока не наберём share*n строк.
+    Через накопленные частоты: раньше цикл по уникальным значениям с маской на каждом шаге был O(n²)
+    и на 1.5 млн строк с непрерывным временем зависал на десятки минут."""
+    window = values[values < upper] if upper is not None else values
+    counts = window.dropna().value_counts().sort_index(ascending=False)
+    if counts.empty:
+        return None
+    cum = counts.cumsum().to_numpy()
+    idx = min(int(np.searchsorted(cum, share * n, side="left")), len(counts) - 1)
+    return counts.index[idx]
 
 
 def choose_split(task, train: pd.DataFrame, test: pd.DataFrame, seed: int = 42, valid_frac: float = 0.2,
