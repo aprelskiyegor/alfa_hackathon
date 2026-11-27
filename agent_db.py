@@ -978,6 +978,13 @@ def prepare(task_path: Path | None, workdir: Path, cli: dict | None = None, log=
         id_col = sample.columns[0]
     if id_col is None:
         id_col = next((c for c in test.columns if _looks_like_key(c) and test[c].is_unique), None)
+    if id_col is None:  # в test нет ID: нумеруем строки по порядку test (иначе KeyError и 0 баллов)
+        id_col = "row_id"
+        while id_col in test.columns or id_col in train.columns:
+            id_col += "_"
+        test = test.copy()
+        test.insert(0, id_col, np.arange(len(test)))
+        _log(f"в test нет колонки-идентификатора — ответ нумеруется по порядку строк ({id_col})", log)
     if sample is None:
         sample = pd.DataFrame({id_col: test[id_col], target: 0})
     holdout = os.getenv("AGENT_DEV_HOLDOUT")
