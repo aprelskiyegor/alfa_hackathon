@@ -15,13 +15,14 @@ import json
 import os
 from pathlib import Path
 import time
+from typing import get_args
 
 import numpy as np
 
 from agent_features import OPS_DOC, TARGET_OPS_DOC
 from agent_llm import LLM, extract_json
 from agent_models import valid_params
-from agent_schemas import ExperimentSpec, Proposal, ValidationError, format_validation_error, proposal_json_schema
+from agent_schemas import ExperimentSpec, Family, Proposal, ValidationError, format_validation_error, proposal_json_schema
 
 def normalize_spec(spec: dict, task, best_spec: dict | None) -> dict:
     """Спецификация от LLM/плейбука -> проверенный словарь. Ошибки -> ValueError с понятным текстом.
@@ -163,10 +164,12 @@ _TARGET_OPS_NEUTRAL = {
 }
 _EXPLICIT_OPS = dict(OPS_DOC)
 _EXPLICIT_OPS["log1p"] = '{"op":"log1p","cols":[...]} — sign(x)*log1p(abs(x))'
-SPEC_SYSTEM_PROMPT = """Ты — исследователь табличных моделей. Предложи проверяемые эксперименты, опираясь на переданный контекст. Хост сам обучает модели и считает метрики; не выдумывай оценки.
+SPEC_SYSTEM_PROMPT = """Ты — исследователь табличных моделей. Предложи проверяемые эксперименты, опираясь на переданный контекст. Хост сам обучает модели и считает метрики. Сформулируй гипотезы с опорой на факты задачи, ошибки модели или результаты прошлых опытов.
+Подсказки, если они есть, дают примеры проверок. Ты можешь развивать собственные гипотезы и выбирать любые доступные операции и семейства моделей.
+Если бюджет позволяет несколько опытов, выбирай гипотезы о разных причинах ошибок. Учитывай already_tried и уточняй, что именно проверяет каждый опыт.
 
 Формат спецификации эксперимента:
-{"family":"lightgbm|catboost|xgboost|extratrees|linear","params":{},"target_transform":"none|log1p|sqrt|gamma","offset":"none|lag","class_weight":"none|balanced|sqrt_balanced","early_stopping_rounds":20..1000,"features":[...],"extends_best":true,"remove_features":[...]}
+{"family":"%s","params":{},"target_transform":"none|log1p|sqrt|gamma","offset":"none|lag","class_weight":"none|balanced|sqrt_balanced","early_stopping_rounds":20..1000,"features":[...],"extends_best":true,"remove_features":[...]}
 target_transform и offset применяются только в регрессии; class_weight — только в классификации. gamma разрешён только для LightGBM-регрессии с положительным таргетом. Число деревьев, потоки и seed задаёт хост.
 offset=lag задаёт поправку к прошлому значению сущности и требует target_lag или target_encode в features. extends_best=true копирует лучшую спецификацию, затем объединяет params, заменяет перечисленные поля и добавляет новые features. remove_features указывается только вместе с extends_best и удаляет операции из копии лучшей спецификации.
 Не используй идентификаторы строк и не пытайся восстановить таргет из test.
@@ -175,8 +178,10 @@ offset=lag задаёт поправку к прошлому значению с
 
 Ответ — только JSON без пояснений:
 {"analysis":"...","experiments":[{"hypothesis":"...","expected":"...","spec":{}}],"stop":false}
-Учитывай max_experiments из budget. Пиши analysis и hypothesis по-русски.""" % "\n".join(
-    f"- {v}" for v in {**_EXPLICIT_OPS, **_TARGET_OPS_NEUTRAL}.values())
+Учитывай max_experiments из budget. Пиши analysis и hypothesis по-русски.""" % (
+    "|".join(get_args(Family)),
+    "\n".join(f"- {v}" for v in {**_EXPLICIT_OPS, **_TARGET_OPS_NEUTRAL}.values()),
+)
 
 
 def _compact_profile(profile: dict, limit: int = 80) -> dict:

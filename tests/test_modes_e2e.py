@@ -58,7 +58,7 @@ class EndToEndTests(unittest.TestCase):
             cmd = [sys.executable, str(ROOT / "solution.py"), str(work / "task.md"),
                    "--run-dir", str(run), "--time-budget", "3" if offline else "39", "--folds", "1",
                    "--n-jobs", "1", "--seed", "42"]
-            if mode != "legacy":
+            if mode != "mixed":
                 cmd.extend(["--spec-mode", mode])
             if offline:
                 cmd.append("--offline")

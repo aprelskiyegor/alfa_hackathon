@@ -62,6 +62,8 @@ class PromptTests(unittest.TestCase):
 
     def test_explicit_system_has_contract_but_no_strategy_advice(self):
         self.assertIn('"target_encode"', SPEC_SYSTEM_PROMPT)
+        self.assertIn("histgb", SPEC_SYSTEM_PROMPT)
+        self.assertIn("можешь развивать собственные гипотезы", SPEC_SYSTEM_PROMPT)
         self.assertIn("Число деревьев, потоки и seed задаёт хост", SPEC_SYSTEM_PROMPT)
         self.assertIn("max_experiments", SPEC_SYSTEM_PROMPT)
         self.assertIn("Не используй идентификаторы", SPEC_SYSTEM_PROMPT)

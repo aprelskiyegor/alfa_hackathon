@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
+import solution
 from agent_runner import Agent
 
 
@@ -42,3 +43,20 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(duplicate["outcome"], "duplicate")
         invalid = self.agent.run_experiment("h", {"family": "absent"}, "llm", proposal=meta)
         self.assertEqual(invalid["outcome"], "spec_error")
+
+
+class CliModesTests(unittest.TestCase):
+    def test_platform_command_defaults_to_mixed_and_explicit_flags_override_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            task_path = Path(tmp) / "task.md"
+            for args, expected in (([], "mixed"), (["--spec-mode", "legacy"], None),
+                                   (["--spec-mode", "minimal"], "minimal"),
+                                   (["--spec-mode", "signal"], "signal"),
+                                   (["--spec-mode", "mixed"], "mixed")):
+                with self.subTest(args=args), patch.object(solution, "_hard_deadline"), \
+                        patch.object(solution, "_has_csv", return_value=True), \
+                        patch.object(solution, "_submission_paths", return_value=[]), \
+                        patch.object(solution, "Agent") as agent:
+                    agent.return_value.run.return_value = {}
+                    self.assertEqual(solution.main([str(task_path), *args]), 0)
+                    self.assertEqual(agent.call_args.kwargs["spec_mode"], expected)

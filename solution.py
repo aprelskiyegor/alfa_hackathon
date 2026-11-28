@@ -104,8 +104,8 @@ def main(argv=None) -> int:
     parser.add_argument("--time-budget", type=float, default=None,
                         help="бюджет от старта процесса, с (по умолчанию лимит 7200 минус запас 600)")
     parser.add_argument("--offline", action="store_true", help="без LLM, только эвристический плейбук")
-    parser.add_argument("--spec-mode", choices=("minimal", "signal", "mixed"),
-                        help="режим методических подсказок исследователя")
+    parser.add_argument("--spec-mode", choices=("minimal", "signal", "mixed", "legacy"), default="mixed",
+                        help="режим подсказок (по умолчанию mixed; legacy — прежний промпт)")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--n-jobs", type=int, default=None)
     parser.add_argument("--run-dir", default=None)
@@ -155,7 +155,7 @@ def main(argv=None) -> int:
     budget = max(60.0, total - (time.time() - PROCESS_START))
     agent = Agent(agent_task, time_budget=budget, seed=args.seed, n_jobs=args.n_jobs,
                   offline=args.offline, run_dir=args.run_dir, n_folds=args.folds, submission_paths=outputs,
-                  spec_mode=args.spec_mode)
+                  spec_mode=None if args.spec_mode == "legacy" else args.spec_mode)
     report = agent.run()
     report["process_seconds"] = round(time.time() - PROCESS_START, 1)
     print(json.dumps(report, ensure_ascii=False, indent=2, default=str))
