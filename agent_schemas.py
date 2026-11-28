@@ -42,6 +42,8 @@ class ExperimentSpec(BaseModel):
     target_transform: Literal["none", "log1p", "sqrt", "gamma"] = "none"
     offset: Literal["none", "lag"] = "none"
     class_weight: Literal["none", "balanced", "sqrt_balanced"] = "none"
+    target_clip: Literal["none", "q995", "q99"] = "none"
+    noise_filter: Literal["none", "drop2", "drop5"] = "none"
     early_stopping_rounds: int | None = Field(None, ge=20, le=1000,
                                               description="терпение early stopping; по умолчанию 100")
     features: list[FeatureOp] = Field(default_factory=list)

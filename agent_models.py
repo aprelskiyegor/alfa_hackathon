@@ -183,6 +183,17 @@ class Model:
         budget = TimeBudget(seconds)
         self.cats = [c for c in cats if c in X.columns]
         self.columns = list(X.columns)
+        # Защита от шума — только для ОБУЧАЮЩЕЙ части: валидацию хост считает по нетронутым меткам, поэтому
+        # на чистых данных вариант просто не пройдёт проверку, а на шумных — выиграет.
+        frac = {"drop2": 0.02, "drop5": 0.05}.get(self.spec.get("noise_filter", "none"), 0.0)
+        if frac and len(X) >= 500:
+            keep = _noise_keep(X, np.asarray(y), self.cats, self.task, frac, self.seed, self.n_jobs)
+            X, y = X.iloc[keep], np.asarray(y)[keep]
+        clip = {"q995": 0.005, "q99": 0.01}.get(self.spec.get("target_clip", "none"), 0.0)
+        if clip and self.task.task_type == "regression":
+            y_num = np.asarray(y, float)
+            lo, hi = np.quantile(y_num, [clip, 1 - clip])
+            y = np.clip(y_num, lo, hi)
         base = None
         if self.task.task_type == "regression":
             y_num = np.asarray(y, float)
@@ -371,7 +382,12 @@ class Model:
         else:
             scaler = StandardScaler()
         if self.task.task_type == "classification":
-            est = make_pipeline(scaler, LogisticRegression(C=self.params.get("C", 1.0), max_iter=500))
+            # sklearn не прервать посреди fit: многоклассовая логрегрессия на 70 тыс. строк шла 910 с при бюджете
+            # опыта 600 и съедала время всего запуска. Линейной модели хватает подвыборки.
+            if len(tr) > 20000:
+                tr = np.sort(np.random.default_rng(self.seed).choice(tr, 20000, replace=False))
+                w_tr = w[tr] if w is not None else None
+            est = make_pipeline(scaler, LogisticRegression(C=self.params.get("C", 1.0), max_iter=200, tol=1e-3))
             est.fit(Xn[tr], y[tr], logisticregression__sample_weight=w_tr)
         else:
             if self.params.get("penalty") == "l1":
@@ -497,3 +513,35 @@ def valid_params(family: str) -> set[str]:
     names -= {"self", "kwargs"}
     _VALID_PARAMS[family] = names
     return names
+
+
+
+def _noise_keep(X: pd.DataFrame, y: np.ndarray, cats: list[str], task, frac: float, seed: int, n_jobs: int) -> np.ndarray:
+    """Индексы строк, которые оставить: убираем долю frac самых «подозрительных» по out-of-fold быстрой модели.
+
+    Регрессия — самые большие |остатки| (испорченные метки: лишний ноль, не та единица измерения).
+    Классификация — самая низкая предсказанная вероятность собственного класса (перепутанные метки)."""
+    import lightgbm as lgb
+    from sklearn.model_selection import KFold
+
+    Xp = _prepare(X, cats, "lightgbm")
+    regression = task.task_type == "regression"
+    if regression:
+        target = np.asarray(y, float)
+        score = np.zeros(len(Xp))
+    else:
+        classes = {str(c): i for i, c in enumerate(task.classes)}
+        target = np.array([classes[str(v)] for v in y])
+        score = np.zeros(len(Xp))
+    for tr, va in KFold(3, shuffle=True, random_state=seed).split(Xp):
+        params = dict(n_estimators=150, learning_rate=0.1, num_leaves=31, verbose=-1, n_jobs=n_jobs, random_state=seed)
+        if regression:
+            m = lgb.LGBMRegressor(objective="l1", **params).fit(Xp.iloc[tr], target[tr])
+            score[va] = np.abs(target[va] - m.predict(Xp.iloc[va]))
+        else:
+            m = lgb.LGBMClassifier(**params).fit(Xp.iloc[tr], target[tr])
+            proba = np.zeros((len(va), len(task.classes)))
+            proba[:, m.classes_] = m.predict_proba(Xp.iloc[va])
+            score[va] = -proba[np.arange(len(va)), target[va]]
+    cut = np.quantile(score, 1 - frac)
+    return np.flatnonzero(score <= cut)

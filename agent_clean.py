@@ -80,21 +80,42 @@ def _unify_case(train_s, test_s):
     return train_s, test_s, int(before - train_s.dropna().nunique())
 
 
-def _sentinel(train_s: pd.Series, test_s: pd.Series):
-    """Заглушка: значение из SENTINELS на краю шкалы, ≥0.3% строк, отделено от остальных большим разрывом."""
+def _special_looking(v: float) -> bool:
+    """«Служебное» число: -1, 99..9 / -99..9, 10^k — так обычно кодируют «нет данных» и сбой датчика."""
+    if v in SENTINELS:
+        return True
+    a = abs(v)
+    if a >= 1000 and float(a).is_integer():
+        digits = str(int(a))
+        return set(digits) == {"9"} or (digits[0] == "1" and set(digits[1:]) == {"0"})
+    return False
+
+
+def _sentinel(train_s: pd.Series, test_s: pd.Series) -> list:
+    """Заглушки колонки: «служебное» значение, точно повторяется в ≥0.3% строк и стоит далеко от остальных.
+
+    Раньше — одна заглушка на колонку и только если остальные значения неотрицательны: признак с -999, 9999
+    и 1e6 одновременно (мусор датчика) оставался как есть. Теперь: несколько значений; «далеко» = больше
+    20 межквартильных размахов от медианы остальных (натуральные данные так точно не повторяются)."""
     values = train_s.dropna()
     if len(values) < 50 or values.nunique() < 5:
-        return None
-    for v in SENTINELS:
-        share = float((values == v).mean())
-        if share < 0.003:
-            continue
-        rest = values[values != v]
-        if v < 0 and v == values.min() and rest.min() >= 0:
-            return v
-        if v > 0 and v == values.max() and rest.max() <= v / 3:
-            return v
-    return None
+        return []
+    counts = values.value_counts()
+    cands = [float(v) for v, n in counts.items() if n / len(values) >= 0.003 and _special_looking(float(v))]
+    if not cands:
+        return []
+    rest = values[~values.isin(cands)]
+    if len(rest) < 20:
+        return []
+    q25, q50, q75 = rest.quantile([0.25, 0.5, 0.75])
+    spread = max(float(q75 - q25), 1e-9)
+    out = []
+    for v in cands:
+        far = abs(v - q50) > 20 * spread
+        edge = v < rest.min() or v > rest.max()
+        if far and edge:
+            out.append(v)
+    return out
 
 
 def clean_values(train: pd.DataFrame, test: pd.DataFrame, id_col, target, numeric_share: float = 0.95) -> dict:
@@ -136,10 +157,11 @@ def clean_values(train: pd.DataFrame, test: pd.DataFrame, id_col, target, numeri
                 tr = tr.astype(float).replace([np.inf, -np.inf], np.nan)
                 te = te.astype(float).replace([np.inf, -np.inf], np.nan)
                 report["inf_to_nan"][c] = inf
-            v = _sentinel(tr, te)
-            if v is not None:
-                report["sentinels_to_nan"][c] = {"value": v, "share_train": round(float((tr == v).mean()), 4)}
-                tr, te = tr.mask(tr == v), te.mask(te == v)
+            found = _sentinel(tr, te)
+            if found:
+                report["sentinels_to_nan"][c] = {"values": found,
+                                                  "share_train": round(float(tr.isin(found).mean()), 4)}
+                tr, te = tr.mask(tr.isin(found)), te.mask(te.isin(found))
         train[c], test[c] = tr, te
         if train[c].nunique(dropna=False) <= 1:
             report["dropped_constant"].append(c)

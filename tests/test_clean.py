@@ -42,7 +42,7 @@ class CleanTest(unittest.TestCase):
         self.assertEqual(set(tr["sex"].dropna()), {"Male", "Female"})
         self.assertEqual(int(tr["sex"].isna().sum()), 4)
         self.assertTrue(pd.api.types.is_numeric_dtype(tr["money"]) and pd.api.types.is_numeric_dtype(te["money"]))
-        self.assertEqual(report["sentinels_to_nan"]["hours"]["value"], -999)
+        self.assertEqual(report["sentinels_to_nan"]["hours"]["values"], [-999.0])
         self.assertFalse((tr["hours"] == -999).any() or (te["hours"] == -999).any())
         self.assertEqual(len(tr), 197)  # три строки без таргета удалены
         self.assertEqual(list(tr.index), list(range(197)))
@@ -70,3 +70,19 @@ class CleanTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SentinelTest(unittest.TestCase):
+    def test_several_sentinels_with_negative_values(self):
+        rng = np.random.default_rng(0)
+        s = pd.Series(rng.normal(size=2000))  # нормальные значения есть и отрицательные
+        junk = rng.random(2000) < 0.06
+        s[junk] = rng.choice([-999.0, 9999.0, 1e6], junk.sum())
+        from agent_clean import _sentinel
+        self.assertEqual(sorted(_sentinel(s, s)), [-999.0, 9999.0, 1e6])
+
+    def test_clean_data_untouched(self):
+        rng = np.random.default_rng(1)
+        from agent_clean import _sentinel
+        self.assertEqual(_sentinel(pd.Series(rng.lognormal(3, 1, 5000).round()), None), [])  # хвост, но не заглушки
+        self.assertEqual(_sentinel(pd.Series(rng.integers(-1, 5, 3000).astype(float)), None), [])  # -1 — обычное значение

@@ -532,7 +532,7 @@ class Agent:
                 first = self.run_experiment(f"бейзлайн {family} упал: пробуем {other}", {"family": other, **base}, "host")
         self._strong_phase(first)
         llm_failures = 0  # подряд: разовые сбои за два часа не должны выключать LLM до конца
-        llm_retry_at = None
+        llm_retry_at, llm_researcher = None, None
         rounds = 0
         while self._can_start_experiment():
             rounds += 1

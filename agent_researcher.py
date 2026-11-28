@@ -35,7 +35,8 @@ def normalize_spec(spec: dict, task, best_spec: dict | None) -> dict:
         removed = [json.dumps(op, sort_keys=True) for op in spec.get("remove_features") or [] if isinstance(op, dict)]
         kept = [op for op in base.get("features", []) if json.dumps(op, sort_keys=True) not in removed]
         base["features"] = kept + list(spec.get("features") or [])
-        for key in ("family", "target_transform", "class_weight", "early_stopping_rounds", "offset"):
+        for key in ("family", "target_transform", "class_weight", "early_stopping_rounds", "offset", "target_clip",
+                    "noise_filter"):
             if key in spec:
                 base[key] = spec[key]
         if spec.get("family") and spec["family"] != best_spec.get("family"):
@@ -74,6 +75,10 @@ def normalize_spec(spec: dict, task, best_spec: dict | None) -> dict:
             out["offset"] = checked.offset
     else:
         out["class_weight"] = checked.class_weight
+    if checked.noise_filter != "none":
+        out["noise_filter"] = checked.noise_filter
+    if checked.target_clip != "none" and task.task_type == "regression":
+        out["target_clip"] = checked.target_clip
     if checked.early_stopping_rounds is not None and checked.early_stopping_rounds != 100:
         out["early_stopping_rounds"] = checked.early_stopping_rounds
     return out
@@ -135,6 +140,9 @@ SYSTEM_PROMPT = """Ты — ведущий ML-исследователь в ав
   "offset": "none" | "lag",  (только регрессия) — "lag": модель учит поправку к прошлому значению той же сущности (lag_* от target_lag, если пусто — te_* от target_encode); ТРЕБУЕТ target_lag/target_encode в features, иначе отклоняется
   "class_weight": "none" | "balanced" | "sqrt_balanced",   (только классификация)
   "early_stopping_rounds": 20..1000 — терпение early stopping (по умолчанию 100; больше — для медленного learning_rate),
+  "target_clip": "none" | "q995" | "q99",  (регрессия) — обрезать выбросы таргета ТОЛЬКО при обучении (квантили обучающей части)
+  "noise_filter": "none" | "drop2" | "drop5" — убрать из обучения 2 или 5 процентов строк, чья метка противоречит остальным данным
+      (out-of-fold быстрая модель); валидация хоста по нетронутым меткам покажет, был ли шум,
   "features": [операции признаков, применяются по порядку],
   "extends_best": true,  — взять спецификацию лучшей модели и ДОБАВИТЬ твои features / заменить указанные поля
   "remove_features": [операции лучшей модели, которые надо убрать]  (только вместе с extends_best)
@@ -408,6 +416,12 @@ class OfflineResearcher:
         family = best.get("family", "lightgbm")
         slow = ({"learning_rate": 0.03, "num_leaves": 127} if family == "lightgbm" else
                 {"learning_rate": 0.04, "depth": 8} if family == "catboost" else {"learning_rate": 0.03})
+        # Шум в метках/таргете: проверяется на валидации по нетронутым меткам — на чистых данных просто не пройдёт.
+        if task.task_type == "regression":
+            add("выбросы таргета (ошибки ввода, не та единица): обрезать таргет по квантилям 0.5%/99.5% только при обучении",
+                {"extends_best": True, "target_clip": "q995"})
+        add("шум в метках: убрать из обучения 2% строк, чья метка противоречит модели на соседних фолдах",
+            {"extends_best": True, "noise_filter": "drop2"})
         add("более медленное и глубокое обучение бустинга", {"extends_best": True, "params": slow})
         add("другое семейство бустинга для разнообразия", {"extends_best": True, "family": "xgboost"})
         if family != "lightgbm":

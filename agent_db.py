@@ -273,6 +273,20 @@ def list_tables(conn: _Conn) -> list[Table]:
     return list(tables.values())
 
 
+def foreign_keys(conn: _Conn) -> list[tuple[str, str, str, str]]:
+    """Объявленные внешние ключи: (таблица, колонка) -> (таблица, колонка), по одной паре колонок.
+
+    Схема прямо говорит, как связаны таблицы, даже если колонки названы по-разному (client_ref ->
+    clients.client_no). По совпадению имён такую связь не найти — справочник терялся целиком."""
+    rows = conn.query(
+        "SELECT src.relname, a.attname, dst.relname, b.attname FROM pg_catalog.pg_constraint c "
+        "JOIN pg_catalog.pg_class src ON src.oid = c.conrelid JOIN pg_catalog.pg_class dst ON dst.oid = c.confrelid "
+        "CROSS JOIN LATERAL unnest(c.conkey, c.confkey) AS k(s, d) "
+        "JOIN pg_catalog.pg_attribute a ON a.attrelid = src.oid AND a.attnum = k.s "
+        "JOIN pg_catalog.pg_attribute b ON b.attrelid = dst.oid AND b.attnum = k.d WHERE c.contype = 'f'")
+    return [tuple(str(v) for v in r) for r in rows]
+
+
 def column_comments(conn: _Conn) -> dict:
     try:
         rows = conn.query(
@@ -496,8 +510,11 @@ def _cat_cols(frame: pd.DataFrame, exclude, max_unique: int = 200) -> list[str]:
 
 
 class FeatureBuilder:
-    def __init__(self, full: pd.DataFrame, protected: set, log=None, max_ts_features: int = 60):
+    def __init__(self, full: pd.DataFrame, protected: set, log=None, max_ts_features: int = 60,
+                 declared: dict | None = None):
         self.full = full
+        # {таблица-справочник: [(колонка событий, колонка справочника)]} из объявленных внешних ключей
+        self.declared = declared or {}
         self.protected = protected  # id, служебные колонки — не трогаем и не используем как ключи
         self.log = log
         self.max_ts_features = max_ts_features
@@ -533,7 +550,20 @@ class FeatureBuilder:
                 continue
             if overlap >= 0.3 and (_looks_like_key(base_col) or dim[col].is_unique or overlap >= 0.9):
                 cands.append({"dim_col": col, "base_col": base_col, "overlap": round(overlap, 3)})
-        return sorted(cands, key=lambda d: -d["overlap"]), alias
+        # Внешние ключи из схемы: связь объявлена, даже если имена колонок разные — берём первыми.
+        for base_col, dim_col in self.declared.get(dim_name, []):
+            if base_col not in self.full.columns or dim_col not in dim.columns:
+                continue
+            if any(c["dim_col"] == dim_col and c["base_col"] == base_col for c in cands):
+                for c in cands:
+                    if c["dim_col"] == dim_col and c["base_col"] == base_col:
+                        c["declared"] = True
+                continue
+            left = _norm_key(self.full[base_col]).dropna()
+            overlap = float(left.isin(set(_norm_key(dim[dim_col]).dropna())).mean()) if len(left) else 0.0
+            if overlap >= 0.05:
+                cands.append({"dim_col": dim_col, "base_col": base_col, "overlap": round(overlap, 3), "declared": True})
+        return sorted(cands, key=lambda d: (not d.get("declared"), -d["overlap"])), alias
 
     # --- один справочник ---
     def try_join(self, name: str, dim: pd.DataFrame) -> bool:
@@ -564,6 +594,11 @@ class FeatureBuilder:
             if cands:
                 done = self._asof(name, dim, cands, d_time)
                 hit = self.report[-1].get("matched_rows", 1.0) if done and self.report else 1.0
+                if done and hit >= 0.2:
+                    try:
+                        self._pit_aggregate(name, dim, cands[0], d_time)
+                    except Exception as exc:  # агрегаты — дополнение; без них остаётся asof
+                        _log(f"{name}: агрегаты до момента события не построены ({type(exc).__name__}: {exc})", self.log)
                 if hit < 0.2:
                     # Время строки train/test — не момент прогноза относительно этой таблицы (дата регистрации
                     # клиента раньше всех его операций): «последняя запись до события» почти всегда пуста.
@@ -817,6 +852,97 @@ class FeatureBuilder:
              f"+{len(added)} признаков, совпало {hit:.0%}", self.log)
         return True
 
+    def _pit_aggregate(self, name, dim, cand, d_time, windows=(7, 30, 90)) -> None:
+        """Агрегаты истории сущности строго ДО момента события (point-in-time) + окна 7/30/90 дней.
+
+        Нерегулярные таблицы (транзакции, визиты, тикеты): одной «последней записи» мало, а агрегат по всей
+        истории ключа видит будущее — например, у ушедшего клиента после оттока операций нет. В train такая
+        «тишина после события» длинная, в test (ближе к концу данных) — короткая: модель учится на утечке и
+        ломается на test. Здесь всё считается накопленными суммами и merge_asof назад: O(n log n)."""
+        work = dim.dropna(subset=[d_time]).copy()
+        work["__k"] = _norm_key(work[cand["dim_col"]])
+        work = work.dropna(subset=["__k"]).sort_values(["__k", d_time])
+        gaps = work.groupby("__k", sort=False)[d_time].diff().dropna()
+        if len(gaps) and float((gaps == gaps.median()).mean()) > 0.5:
+            return  # регулярный ряд (почасовые измерения): для него уже есть скользящие средние в _asof
+        if work.groupby("__k").size().median() < 2:
+            return  # по записи на сущность — копить нечего
+        skip = {cand["dim_col"], "__k", d_time}
+        num = [c for c in _numeric_cols(work, skip) if not _looks_like_key(c)][:5]
+        cats = [c for c in _cat_cols(work, skip, max_unique=30) if not _looks_like_key(c)][:3]
+        cum = pd.DataFrame({"__k": work["__k"].to_numpy(), "__t": work[d_time].to_numpy()})
+        g = work.groupby("__k", sort=False)
+        cum["n"] = g.cumcount().to_numpy() + 1.0
+        for c in num:
+            v = pd.to_numeric(work[c], errors="coerce").fillna(0.0)
+            cum[f"s_{c}"] = v.groupby(work["__k"], sort=False).cumsum().to_numpy()
+            cum[f"q_{c}"] = (v * v).groupby(work["__k"], sort=False).cumsum().to_numpy()
+            cum[f"mx_{c}"] = v.groupby(work["__k"], sort=False).cummax().to_numpy()
+        made = []
+        for c in cats:
+            for v in work[c].astype(str).value_counts().index[:6]:
+                safe = re.sub(r"\W+", "_", v)[:20] or "v"
+                col = f"c_{c}_{safe}"
+                cum[col] = (work[c].astype(str) == v).astype(float).groupby(work["__k"], sort=False).cumsum().to_numpy()
+                made.append(col)
+        left = pd.DataFrame({"__row": np.arange(len(self.full)), "__t": self.full[self.event_time],
+                             "__k": _norm_key(self.full[cand["base_col"]])}).dropna(subset=["__t", "__k"])
+
+        def asof(shift_days=0):
+            q = left.assign(__t=left["__t"] - pd.Timedelta(days=shift_days)).sort_values("__t")
+            # строго раньше события: запись в ту же секунду ещё не известна в момент прогноза
+            m = pd.merge_asof(q, cum.sort_values("__t"), on="__t", by="__k", direction="backward",
+                              allow_exact_matches=False)
+            return m.sort_values("__row")
+
+        now = asof(0)
+        rows = now["__row"].to_numpy()
+        existing = set(self.full.columns)
+        added = []
+
+        def put(label, values, desc):
+            new = _safe_name(existing, name, f"{name}__pit_{label}")
+            out = np.full(len(self.full), np.nan)
+            out[rows] = values
+            self.full[new] = out
+            existing.add(new); added.append(new); self.source[new] = name
+            self.descriptions[new] = desc
+
+        n_now = now["n"].fillna(0.0).to_numpy()
+        put("count", n_now, f"сколько записей {name} у сущности было до события")
+        for c in num:
+            s_now, q_now = now[f"s_{c}"].fillna(0.0).to_numpy(), now[f"q_{c}"].fillna(0.0).to_numpy()
+            with np.errstate(invalid="ignore", divide="ignore"):
+                mean = np.where(n_now > 0, s_now / np.maximum(n_now, 1), np.nan)
+                var = np.where(n_now > 1, (q_now - n_now * mean ** 2) / np.maximum(n_now - 1, 1), np.nan)
+            put(f"sum_{c}", s_now, f"сумма {name}.{c} до события")
+            put(f"mean_{c}", mean, f"среднее {name}.{c} до события")
+            put(f"std_{c}", np.sqrt(np.clip(var, 0, None)), f"разброс {name}.{c} до события")
+            put(f"max_{c}", now[f"mx_{c}"].to_numpy(), f"максимум {name}.{c} до события")
+        for col in made:
+            with np.errstate(invalid="ignore", divide="ignore"):
+                share = np.where(n_now > 0, now[col].fillna(0.0).to_numpy() / np.maximum(n_now, 1), np.nan)
+            put(f"share_{col[2:]}", share, f"доля записей {name} со значением {col[2:]} до события")
+        for days in windows:  # окно = накопленное к событию минус накопленное к (событие − окно)
+            back = asof(days)
+            n_back = back["n"].fillna(0.0).to_numpy()
+            put(f"count_{days}d", n_now - n_back, f"записей {name} за {days} дней до события")
+            for c in num[:3]:
+                put(f"sum_{c}_{days}d", now[f"s_{c}"].fillna(0.0).to_numpy() - back[f"s_{c}"].fillna(0.0).to_numpy(),
+                    f"сумма {name}.{c} за {days} дней до события")
+        if len(windows) >= 2:  # тренд активности: последние 30 дней против предыдущих
+            a, b = f"{name}__pit_count_{windows[1]}d", f"{name}__pit_count_{windows[2]}d"
+            if a in self.full.columns and b in self.full.columns:
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    rate_recent = self.full[a] / windows[1]
+                    rate_before = (self.full[b] - self.full[a]) / (windows[2] - windows[1])
+                put("activity_trend", (rate_recent - rate_before).to_numpy()[rows],
+                    f"изменение частоты записей {name}: последние {windows[1]} дней против предыдущих")
+        self.full = self.full.copy()
+        self.report.append({"table": name, "mode": "pit_aggregate", "keys": [cand["base_col"]], "added": len(added)})
+        _log(f"{name}: агрегаты строго до события и окна {list(windows)} дней по {cand['base_col']}, "
+             f"+{len(added)} признаков", self.log)
+
     def time_only(self, name: str, dim: pd.DataFrame) -> bool:
         """Ряд со своим ключом, которого нет в событиях (station_id): берём среднее по городу на каждый час."""
         d_time = _measurement_time(dim)
@@ -1066,6 +1192,13 @@ def prepare(task_path: Path | None, workdir: Path, cli: dict | None = None, log=
              + (f", ещё test={[t.name for t in roles['test_parts']]}" if roles.get("test_parts") else ""), log)
         description = _description(task_path, conn, tables)
         comments = column_comments(conn)
+        try:
+            fks = foreign_keys(conn)
+            if fks:
+                _log("внешние ключи: " + ", ".join(f"{a}.{b}->{c}.{d}" for a, b, c, d in fks[:12]), log)
+        except Exception as exc:  # нет прав на каталог — работаем по именам колонок, как раньше
+            fks = []
+            _log(f"внешние ключи не прочитаны: {exc}", log)
         frames = {}
         for t in tables:
             t1 = time.time()
@@ -1146,7 +1279,17 @@ def prepare(task_path: Path | None, workdir: Path, cli: dict | None = None, log=
     dictionary_text: dict[str, str] = {}
     features = [c for c in test.columns if c in train.columns and c != target]
     full = pd.concat([train[features], test[features]], ignore_index=True)
-    builder = FeatureBuilder(full, protected={id_col} if id_col else set(), log=log)
+    base_names = {t.name for t in [roles["train"], roles["test"], roles.get("labels")] + list(roles.get("train_parts") or [])
+                  + list(roles.get("test_parts") or []) if t is not None}
+    declared: dict[str, list] = {}
+    for src_t, src_c, dst_t, dst_c in fks:
+        if src_t in base_names and dst_t not in base_names:  # события -> справочник
+            declared.setdefault(dst_t, []).append((src_c, dst_c))
+        elif dst_t in base_names and src_t not in base_names:  # дочерняя таблица ссылается на события/сущность
+            declared.setdefault(src_t, []).append((dst_c, src_c))
+        elif src_t not in base_names and dst_t not in base_names:  # цепочка справочников (ads -> campaigns)
+            declared.setdefault(dst_t, []).append((src_c, dst_c))
+    builder = FeatureBuilder(full, protected={id_col} if id_col else set(), log=log, declared=declared)
     _log(f"время события: {builder.event_time}", log)
     role_tables = [roles["train"], roles["test"], roles["sample"], roles.get("labels")] + \
         list(roles.get("train_parts") or []) + list(roles.get("test_parts") or [])
