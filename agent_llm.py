@@ -104,7 +104,7 @@ class LLM:
         return bool(self.model) and tokens_ok and cost_ok
 
     def chat(self, messages: list[dict], max_tokens: int | None = None, temperature: float = 0.4, retries: int = 2,
-             schema: dict | None = None) -> str:
+             schema: dict | None = None, seed: int | None = None) -> str:
         """schema — JSON Schema ответа: Ollama получает её в `format` (жёстко ограничивает вывод),
         OpenAI-совместимый API — в `response_format`, только при AGENT_STRUCTURED=1. Если провайдер отвергнет response_format/extra_body (HTTP 400) — повтор без них."""
         self.last_reasoning = self.last_finish = self.last_note = ""
@@ -129,6 +129,10 @@ class LLM:
             url = self.base_url.removesuffix("/v1") + "/api/chat"
             body = {"model": self.model, "messages": messages, "stream": False, "think": think,
                     "options": {"num_ctx": self.num_ctx, "num_predict": max_tokens, "temperature": temperature}}
+            if seed is not None:
+                if self.max_total_tokens - self.used_tokens < self.num_ctx:
+                    raise LLMError("LLM token budget exhausted: недостаточно токенов для контекста Ollama")
+                body["options"]["seed"] = seed
             if schema is not None and self.structured:
                 body["format"] = schema
         else:

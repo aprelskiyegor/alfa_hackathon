@@ -5,9 +5,9 @@
 Последний запрос сохраняет в tests/last_llm_request.json — удобно смотреть, что видит LLM.
 """
 
+import argparse
 import json
 import time
-import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -27,20 +27,35 @@ ANSWERS = [
     }, ensure_ascii=False),
     json.dumps({"analysis": "Идеи исчерпаны", "experiments": [], "stop": True}, ensure_ascii=False),
 ]
-calls = {"n": 0}
+# Два логических запроса с опытами позволяют проверить обе половины mixed.
+MODE_ANSWERS = [
+    ANSWERS[0],
+    json.dumps({"experiments": [
+        {"hypothesis": "Проверить min_child_samples=17", "spec": {"family": "lightgbm", "params": {"min_child_samples": 17}}},
+        {"hypothesis": "Повторить исходную базу", "spec": {"family": "lightgbm"}},
+    ]}, ensure_ascii=False),
+    json.dumps({"experiments": [
+        {"hypothesis": "Проверить num_leaves=19", "spec": {"family": "lightgbm", "params": {"num_leaves": 19}}},
+        {"hypothesis": "Проверка схемы", "spec": {"family": "unknown"}},
+    ]}, ensure_ascii=False),
+    ANSWERS[-1],
+]
 
 
 class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        time.sleep(float(sys.argv[2]) if len(sys.argv) > 2 else 0)  # имитация медленной LLM
-        Path(__file__).with_name("last_llm_request.json").write_text(json.dumps(body, ensure_ascii=False, indent=1),
-                                                              encoding="utf-8")
-        answer = ANSWERS[min(calls["n"], len(ANSWERS) - 1)]
-        calls["n"] += 1
+        time.sleep(self.server.delay)
+        if self.server.capture:
+            with self.server.capture.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(body, ensure_ascii=False) + "\n")
+        else:
+            Path(__file__).with_name("last_llm_request.json").write_text(json.dumps(body, ensure_ascii=False, indent=1), encoding="utf-8")
+        answer = self.server.answers[min(self.server.calls, len(self.server.answers) - 1)]
+        self.server.calls += 1
         message = {"role": "assistant", "content": answer}
-        if (body.get("reasoning") or {}).get("enabled"):  # AGENT_THINK=1
-            message["reasoning"] = f"Фейковые рассуждения к ответу {calls['n']}"
+        if (body.get("reasoning") or {}).get("enabled"):
+            message["reasoning"] = f"Фейковые рассуждения к ответу {self.server.calls}"
         payload = {"choices": [{"message": message, "finish_reason": "stop"}],
                    "usage": {"total_tokens": sum(len(m["content"]) for m in body["messages"]) // 3}}
         data = json.dumps(payload).encode()
@@ -54,5 +69,21 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+def make_server(port=0, delay=0, capture=None, mode_test=False):
+    server = HTTPServer(("127.0.0.1", port), Handler)
+    server.capture = capture
+    server.answers = MODE_ANSWERS if mode_test else ANSWERS
+    server.delay = delay
+    server.calls = 0
+    return server
+
+
 if __name__ == "__main__":
-    HTTPServer(("127.0.0.1", int(sys.argv[1] if len(sys.argv) > 1 else 8765)), Handler).serve_forever()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("port", type=int, default=8765, nargs="?")
+    parser.add_argument("delay", type=float, default=0, nargs="?")
+    parser.add_argument("--capture", type=Path, help="JSONL для всех полученных HTTP-запросов")
+    parser.add_argument("--mode-test", action="store_true")
+    args = parser.parse_args()
+    with make_server(args.port, args.delay, args.capture, args.mode_test) as server:
+        server.serve_forever()
