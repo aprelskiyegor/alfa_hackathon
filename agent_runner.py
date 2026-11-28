@@ -54,7 +54,9 @@ class Agent:
         self.n_jobs = n_jobs or min(8, os.cpu_count() or 4)
         self.spec_mode = spec_mode
         self.offline = offline
-        self.per_round = experiments_per_round
+        # Гипотез за раунд: LLM отвечает за секунды, а запрос стоит одинаково при 2 и 4 гипотезах — просим больше.
+        self.per_round = int(os.getenv("AGENT_PER_ROUND", max(experiments_per_round, 3)))
+        self.per_round_max = max(self.per_round, int(os.getenv("AGENT_PER_ROUND_MAX", 4)))
         self.n_folds = n_folds
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         self.run_dir = Path(run_dir) if run_dir else self.task_path.parent / "agent_runs" / stamp
@@ -597,11 +599,21 @@ class Agent:
                                               "экспериментами меньше разброса фолдов может быть случайной"},
                 "shift": self._shift_for_llm(), "allowed_params": self._allowed_params(),
                 "knowledge": {} if self.spec_mode else select_knowledge(self.task.summary(), self.profile, self.split["kind"]), "history": history, "best": best, "errors": self.errors,
-                "seen_specs": self.seen_specs,
+                "seen_specs": self.seen_specs, "database": self._database_report(),
                 "allow_offline_tuning": not self._offline_tuning_on_plateau(),
                 "prompt_chars": self.llm.prompt_chars() if self.llm is not None else None,
                 "budget": {"remaining_seconds": round(self.remaining), "typical_experiment_seconds": round(self._avg_experiment_seconds()),
                            "max_experiments": max_experiments}}
+
+    def _database_report(self) -> dict | None:
+        """Сведения о выбранной базе (db_report.json рядом с task.md, его пишет agent_db.prepare) — для LLM."""
+        if not hasattr(self, "_db_report"):
+            path = self.task_path.parent / "db_report.json"
+            try:
+                self._db_report = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+            except (OSError, ValueError):
+                self._db_report = None
+        return self._db_report
 
     def _strong_phase(self, first: dict) -> None:
         """Фаза 1: сильные ходы (ключ сущности, лаг, log-таргет, веса классов, смена семейства).
@@ -816,7 +828,8 @@ class Agent:
             per_round = self.per_round
             if self.llm is not None and self.llm_seconds:
                 # Ответ LLM дорогой, эксперимент дешёвый — проверяем за раунд больше гипотез.
-                per_round = int(np.clip(np.median(self.llm_seconds) / max(self._avg_experiment_seconds(), 1), self.per_round, 4))
+                per_round = int(np.clip(np.median(self.llm_seconds) / max(self._avg_experiment_seconds(), 1), self.per_round,
+                                            self.per_round_max))
             state = self._state(max(1, min(per_round, fit)))
             researcher = asked = self.researcher
             llm_error, slots_round, paced = None, rounds, None
@@ -848,7 +861,8 @@ class Agent:
                 origin["base_id"] = (state["best"] or {}).get("id")
             self.journal({**origin, "mode": self.spec_mode or "legacy", "round": rounds, "researcher": researcher.name, "analysis": proposal["analysis"],
                           "experiments": proposal["experiments"], "stop": bool(proposal.get("stop")),
-                          "llm_calls": list(getattr(asked, "round_calls", [])), "llm_error": llm_error})
+                          "llm_calls": list(getattr(asked, "round_calls", [])), "llm_error": llm_error,
+                          "llm_role": getattr(asked, "last_role", None) if asked is not self.fallback else None})
             if proposal["analysis"]:
                 self.log(f"Анализ ({researcher.name}): {proposal['analysis'][:400]}")
             if not proposal["experiments"] and researcher is not self.fallback:

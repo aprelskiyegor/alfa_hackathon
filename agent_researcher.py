@@ -13,14 +13,16 @@ import hashlib
 import uuid
 import json
 import os
+import re
 from pathlib import Path
 import time
 from typing import get_args
 
 import numpy as np
 
+from agent_context import ContextOverflow, Meter, build_context, default_prompt_chars, limits, retry_messages, role_order
 from agent_features import OPS_DOC, TARGET_OPS_DOC
-from agent_llm import LLM, extract_json
+from agent_llm import LLM, LLMError, extract_json
 from agent_models import valid_params
 from agent_schemas import ExperimentSpec, Family, Proposal, ValidationError, format_validation_error, proposal_json_schema
 
@@ -255,6 +257,11 @@ def _tried_summary(history: list[dict], limit: int = 60) -> list[str]:
     return out
 
 
+# Ответ провайдера «запрос длиннее окна модели» (OpenAI-совместимые API и vLLM пишут по-разному)
+_CONTEXT_ERROR = re.compile(r"context[ _-]?(length|window)|maximum context|too (long|many tokens)|"
+                            r"exceeds? .{0,40}(context|token)|prompt is too long|max_model_len", re.I)
+
+
 class LLMResearcher:
     name = "llm"
 
@@ -268,6 +275,15 @@ class LLMResearcher:
         self.seed = seed
         self.call_no = 0
         self.round_calls = []
+        # --- сборка контекста по ролям (ветка context_memory): используется при spec_mode=None (--spec-mode legacy)
+        self.meter = Meter()  # оценка токенов, калибруется по prompt_tokens провайдера
+        self.roles = role_order()  # data / model по очереди (AGENT_LLM_ROLES)
+        self.round_no = 0
+        self.last_role: str | None = None
+        self.last_context: dict | None = None  # диагностика сборки последнего запроса
+        # лимит запроса: 72 тыс. символов для API, 36 тыс. для Ollama; уменьшается, если провайдер скажет,
+        # что запрос не влез в окно модели
+        self.prompt_chars = default_prompt_chars(getattr(llm, "provider", None))
 
     def _base_payload(self, state):
         payload = {
@@ -400,6 +416,114 @@ class LLMResearcher:
         return "legacy"
 
     def propose(self, state: dict) -> dict:
+        """Два способа собрать запрос одиночного исследователя:
+        - spec_mode minimal/signal/mixed (по умолчанию mixed) — подсказки и запись запросов (ветка Раковского);
+        - spec_mode=None (--spec-mode legacy) — контекст по ролям data/model с бюджетом блоками (ветка context_memory);
+          AGENT_CONTEXT=legacy внутри него — самая старая сборка.
+        Режим --multi-agent этот метод не использует: у ролей свой RoleResearcher."""
+        if self.spec_mode is None:
+            return self._propose_context(state)
+        return self._propose_spec(state)
+
+    def _chat(self, messages, context: dict | None = None):
+        started = time.time()
+        self.call_no += 1
+        self.round_calls.append(self.call_no)
+        extra = {"context": context} if context is not None else {}
+        try:
+            text = self.llm.chat(messages, schema=proposal_json_schema())
+        except Exception as exc:
+            self._record(started, messages, response="", error=f"{type(exc).__name__}: {exc}"[:500], **extra)
+            raise
+        # Сверка оценки размера с фактом провайдера (usage.prompt_tokens / prompt_eval_count)
+        check = self.meter.observe(sum(len(m["content"]) for m in messages), self.llm.last_prompt_tokens)
+        if check is not None:
+            extra["prompt_size_check"] = check
+        self._record(started, messages, response=text, **extra)
+        self.log(f"LLM ответила за {time.time() - started:.0f}s (prompt ~{self.llm.last_prompt_tokens} токенов; "
+                 f"потрачено {self.llm.cost:.2f} ₽ из {self.llm.max_cost:.0f})")
+        return text
+
+    def _legacy_content(self, state: dict) -> str:
+        """Прежняя сборка (AGENT_CONTEXT=legacy): лучшие и последние опыты, сокращение по очереди."""
+        payload = {
+            "host_findings": state.get("host_findings", []),
+            "task": state["task"], "task_description": state["description"][:4000],
+            "data_profile": _compact_profile(state["profile"]), "validation": state["validation"],
+            "train_test_shift": state["shift"], "allowed_params": state.get("allowed_params", {}),
+            "knowledge": state.get("knowledge", {}),
+            "history": _compact_history(state["history"], state["task"]["maximize"]),
+            "history_note": f"показаны лучшие и последние опыты из {len(state['history'])}; applied — что опыт "
+                            "РЕАЛЬНО изменил (если там nothing/0 новых столбцов — гипотеза не была проверена)",
+            "already_tried": _tried_summary(state["history"]),
+            "best": copy.deepcopy(state["best"]), "budget": state["budget"],
+            "previous_errors": state.get("errors", [])[-3:],
+        }
+        return self._fit_prompt(payload, state)
+
+    def _save_state(self, state: dict) -> None:
+        """Последнее состояние, по которому собирался запрос: для сравнения сборок (scripts/compare_context.py)."""
+        if self.run_dir is None or os.getenv("AGENT_SAVE_LLM_STATE", "1") == "0":
+            return
+        try:
+            safe = {k: v for k, v in state.items() if k != "seen_specs"}
+            (self.run_dir / "llm_state_last.json").write_text(
+                json.dumps(safe, ensure_ascii=False, default=str), encoding="utf-8")
+        except Exception:  # noqa: BLE001 — диагностика не должна ломать раунд
+            pass
+
+    def _record_overflow(self, diag: dict, reason: str) -> None:
+        if self.run_dir is None:
+            return
+        with open(self.run_dir / "llm_calls.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps({"call": None, "skipped": True, "error": f"ContextOverflow: {reason}"[:500],
+                                "context": diag}, ensure_ascii=False, default=str) + "\n")
+
+    def _propose_context(self, state: dict) -> dict:
+        """Сборка контекста по ролям data/model с бюджетом блоками (ветка context_memory)."""
+        self.round_calls = []
+        system = SYSTEM_PROMPT + _playbook(state["task"].get("task_type"))
+        self._save_state(state)
+        if os.getenv("AGENT_CONTEXT", "roles") == "legacy":
+            content = self._legacy_content(state)
+            diag = {"role": "legacy", "total_chars": len(system) + len(content)}
+        else:
+            role = self.roles[self.round_no % len(self.roles)]
+            self.round_no += 1
+            try:
+                content, diag = build_context(state, role, system, self.meter, total_chars=self.prompt_chars)
+            except ContextOverflow as exc:
+                # обязательный минимум не влезает: причину — в журнал вызовов, раунд — offline-плейбуку
+                self._record_overflow(getattr(exc, "diagnostics", {}), str(exc))
+                self.log(f"LLM не спрашиваем: {exc}")
+                raise
+        self.last_role, self.last_context = diag.get("role"), diag
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": content}]
+        try:
+            text = self._chat(messages, context=diag)
+        except LLMError as exc:
+            # Запрос не влез в окно модели (HTTP 400 «context length»): лимит -40%, тот же раунд собираем заново.
+            if diag.get("role") == "legacy" or not _CONTEXT_ERROR.search(str(exc)) or self.prompt_chars <= 20000:
+                raise
+            self.prompt_chars = int(self.prompt_chars * 0.6)
+            self.log(f"Запрос не влез в окно модели — лимит запроса теперь {self.prompt_chars} символов")
+            content, diag = build_context(state, diag["role"], system, self.meter, total_chars=self.prompt_chars)
+            self.last_context = diag
+            messages = [{"role": "system", "content": system}, {"role": "user", "content": content}]
+            text = self._chat(messages, context={**diag, "shrunk_after_context_error": True})
+        try:
+            answer = Proposal.model_validate(extract_json(text))
+        except (ValueError, ValidationError) as exc:
+            detail = format_validation_error(exc) if isinstance(exc, ValidationError) else str(exc)
+            retry = retry_messages(messages, text, detail, limits(self.meter, self.prompt_chars))
+            retry_diag = {**diag, "retry": True, "total_chars": sum(len(m["content"]) for m in retry)}
+            answer = Proposal.model_validate(extract_json(self._chat(retry, context=retry_diag)))
+        return {"analysis": answer.analysis[:2000],
+                "experiments": [e.model_dump() for e in answer.experiments],
+                "stop": answer.stop}
+
+
+    def _propose_spec(self, state: dict) -> dict:
         self.round_calls = []
         request_id = uuid.uuid4().hex
         base = self._base_payload(state)

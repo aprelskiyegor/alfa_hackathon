@@ -57,7 +57,9 @@ class Handler(BaseHTTPRequestHandler):
         if (body.get("reasoning") or {}).get("enabled"):
             message["reasoning"] = f"Фейковые рассуждения к ответу {self.server.calls}"
         payload = {"choices": [{"message": message, "finish_reason": "stop"}],
-                   "usage": {"total_tokens": sum(len(m["content"]) for m in body["messages"]) // 3}}
+                   "usage": {"total_tokens": sum(len(m["content"]) for m in body["messages"]) // 3,
+                             # грубый «фактический» размер, как его отдаёт провайдер: для сверки с оценкой агента
+                             "prompt_tokens": sum(len(m["content"]) for m in body["messages"]) * 10 // 33}}
         data = json.dumps(payload).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
