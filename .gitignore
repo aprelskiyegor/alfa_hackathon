@@ -10,3 +10,6 @@ tests/last_llm_request.json
 .idea/
 dist/
 agent_work/
+
+# Local credentials
+.secrets/
