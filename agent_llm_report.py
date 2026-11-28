@@ -70,6 +70,20 @@ def _call_section(call: dict) -> list[str]:
     if call.get("finish_reason"):
         head += f", завершение: {call['finish_reason']}"
     out = [head]
+    ctx = call.get("context") or {}
+    if ctx:
+        out += ["", f"Контекст: роль {ctx.get('role')}, {ctx.get('total_chars')} символов"
+                    f" (лимит {ctx.get('limit_chars', '—')}), оценка {ctx.get('estimated_tokens', '—')} токенов"
+                    + (", повтор после ошибки JSON" if ctx.get("retry") else "")]
+        ids = [e.get("id") for e in ctx.get("included_experiments") or []]
+        if ids:
+            out.append(f"Опыты в контексте: {', '.join(map(str, ids))}")
+        if ctx.get("trimmed_blocks"):
+            out.append(f"Сокращено: {', '.join(ctx['trimmed_blocks'])}")
+    check = call.get("prompt_size_check")
+    if check:
+        out.append(f"Размер по данным провайдера: {check.get('actual_prompt_tokens')} токенов, "
+                   f"оценка {check.get('estimated_tokens')} (ошибка {check.get('estimate_error'):+.0%})")
     if call.get("error"):
         out += ["", f"Ошибка вызова: {_line(call['error'])}"]
     reasoning = call.get("reasoning") or ""

@@ -344,9 +344,19 @@ class Agent:
                                               "экспериментами меньше разброса фолдов может быть случайной"},
                 "shift": self._shift_for_llm(), "allowed_params": self._allowed_params(),
                 "knowledge": select_knowledge(self.task.summary(), self.profile, self.split["kind"]), "history": history, "best": best, "errors": self.errors,
-                "seen_specs": self.seen_specs,
+                "seen_specs": self.seen_specs, "database": self._database_report(),
                 "budget": {"remaining_seconds": round(self.remaining), "typical_experiment_seconds": round(self._avg_experiment_seconds()),
                            "max_experiments": max_experiments}}
+
+    def _database_report(self) -> dict | None:
+        """Сведения о выбранной базе (db_report.json рядом с task.md, его пишет agent_db.prepare) — для LLM."""
+        if not hasattr(self, "_db_report"):
+            path = self.task_path.parent / "db_report.json"
+            try:
+                self._db_report = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+            except (OSError, ValueError):
+                self._db_report = None
+        return self._db_report
 
     def _strong_phase(self, first: dict) -> None:
         """Фаза 1: сильные ходы (ключ сущности, лаг, log-таргет, веса классов, смена семейства).
@@ -573,7 +583,8 @@ class Agent:
                 llm_failures = 0
             self.journal({"round": rounds, "researcher": researcher.name, "analysis": proposal["analysis"],
                           "experiments": proposal["experiments"], "stop": bool(proposal.get("stop")),
-                          "llm_calls": list(getattr(asked, "round_calls", [])), "llm_error": llm_error})
+                          "llm_calls": list(getattr(asked, "round_calls", [])), "llm_error": llm_error,
+                          "llm_role": getattr(asked, "last_role", None) if asked is not self.fallback else None})
             if proposal["analysis"]:
                 self.log(f"Анализ ({researcher.name}): {proposal['analysis'][:400]}")
             if not proposal["experiments"] and researcher is not self.fallback:
