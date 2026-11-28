@@ -270,6 +270,11 @@ class LLMResearcher:
         }
         if self.spec_mode:
             payload.pop("knowledge")
+            cleaning = payload["data_profile"].get("automatic_cleaning")
+            if isinstance(cleaning, dict) and cleaning.get("notes"):
+                payload["data_profile"]["automatic_cleaning"] = {
+                    **cleaning, "notes": [note.partition(" — возможна ошибка ввода")[0] for note in cleaning["notes"]]}
+
             diagnostics = (payload["best"] or {}).get("diagnostics", {})
             diagnostics.get("fit_vs_valid", {}).pop("note", None)
         return payload
