@@ -40,7 +40,9 @@ class Agent:
         self.seed = seed
         self.n_jobs = n_jobs or min(8, os.cpu_count() or 4)
         self.offline = offline
-        self.per_round = experiments_per_round
+        # Гипотез за раунд: LLM отвечает за секунды, а запрос стоит одинаково при 2 и 4 гипотезах — просим больше.
+        self.per_round = int(os.getenv("AGENT_PER_ROUND", max(experiments_per_round, 3)))
+        self.per_round_max = max(self.per_round, int(os.getenv("AGENT_PER_ROUND_MAX", 4)))
         self.n_folds = n_folds
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         self.run_dir = Path(run_dir) if run_dir else self.task_path.parent / "agent_runs" / stamp
@@ -554,7 +556,8 @@ class Agent:
             per_round = self.per_round
             if self.llm is not None and self.llm_seconds:
                 # Ответ LLM дорогой, эксперимент дешёвый — проверяем за раунд больше гипотез.
-                per_round = int(np.clip(np.median(self.llm_seconds) / max(self._avg_experiment_seconds(), 1), self.per_round, 4))
+                per_round = int(np.clip(np.median(self.llm_seconds) / max(self._avg_experiment_seconds(), 1), self.per_round,
+                                            self.per_round_max))
             state = self._state(max(1, min(per_round, fit)))
             researcher = asked = self.researcher
             llm_error, slots_round, paced = None, rounds, None
