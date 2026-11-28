@@ -58,6 +58,7 @@ def _find_csv(task_dir: Path, text: str, stem: str) -> Path | None:
 def _metric_from_text(text: str, task_type: str | None, n_classes: int) -> str | None:
     lower = text.lower()
     patterns = [
+        ("qwk", r"\bqwk\b|quadratic[\s_-]+weighted[\s_-]+kappa|квадратичн\w*\s+взвешенн\w*\s+каппа"),
         ("rmsle", r"rmsle|root mean squared log"),
         ("rmse", r"\brmse\b|root mean squared error"),
         ("mape", r"\bmape\b"),
@@ -196,38 +197,65 @@ def _expand_dates(train: pd.DataFrame, test: pd.DataFrame, skip: set) -> list[st
     return found
 
 
-def _expand_text(train: pd.DataFrame, test: pd.DataFrame, skip: set, top_words: int = 50) -> list[str]:
+def _expand_text(train: pd.DataFrame, test: pd.DataFrame, skip: set, top_words: int = 50, *, fit_rows=None) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Свободный текст -> длина, число слов и частоты самых частых слов.
 
     Без этого текст попадает в модель категорией, где почти каждое значение уникально (accuracy ~ монетка).
     Признак текста: строки, в среднем ≥3 слов, и большинство значений уникальны.
     """
-    found = []
+    from sklearn.decomposition import TruncatedSVD
+    from sklearn.feature_extraction.text import TfidfVectorizer
+
+    fit_rows = np.arange(len(train)) if fit_rows is None else fit_rows
+    fit_size = len(fit_rows)
+    dropped = []
+    blocks = []
+    embedded = 0
     for c in list(train.columns):
         if c in skip or c not in test.columns or train[c].dtype != object:
             continue
-        sample = train[c].dropna().astype(str).head(2000)
+        sample = train[c].iloc[fit_rows].dropna().astype(str).head(2000)
         if sample.empty or sample.str.split().str.len().mean() < 3 or sample.nunique() < 0.5 * len(sample):
             continue
-        found.append(c)
+        dropped.append(c)
         both = pd.concat([train[c], test[c]], ignore_index=True).fillna("").astype(str).str.lower()
         tokens = both.str.findall(r"\w+")
-        counts = pd.Series([t for row in tokens.iloc[:len(train)] for t in set(row)]).value_counts()
-        vocab = [w for w, k in counts.items() if k >= max(5, 0.005 * len(train))][:top_words]
+        counts = pd.Series([t for row in tokens.iloc[fit_rows] for t in set(row)]).value_counts()
+        limit = min(200, max(top_words, 4_000_000 // max(len(both), 1)))
+        vocab = [word for word, count in counts.items()
+                 if max(3, .001 * fit_size) <= count <= .5 * fit_size][:limit]
         feats = {f"{c}__len": both.str.len(), f"{c}__words": tokens.str.len()}
-        for i, w in enumerate(vocab):
-            safe = re.sub(r"\W", "_", w)[:20] or f"t{i}"
-            feats[f"{c}__w_{safe}"] = tokens.apply(lambda row, w=w: row.count(w))
-        block = pd.DataFrame(feats)
-        n = len(train)
-        for frame, part in ((train, block.iloc[:n]), (test, block.iloc[n:])):
-            for name in block.columns:
-                frame[name] = part[name].to_numpy()
-            frame.drop(columns=[c], inplace=True)
-    return found
+        for i, word in enumerate(vocab):
+            safe = re.sub(r"\W", "_", word)[:20]
+            feats[f"{c}__w_{i}_{safe}"] = tokens.apply(lambda row: row.count(word)).astype(np.int32)
+        if embedded < 3 and 20 <= fit_size and len(both) <= 150_000:
+            vectorizer = TfidfVectorizer(min_df=2, max_features=4096, sublinear_tf=True,
+                                         dtype=np.float32)
+            try:
+                fit_matrix = vectorizer.fit_transform(both.iloc[fit_rows])
+                components = min(16, fit_matrix.shape[1] - 1, fit_matrix.shape[0] - 1)
+                if components >= 2:
+                    reducer = TruncatedSVD(n_components=components, n_iter=5, random_state=42)
+                    reducer.fit(fit_matrix)
+                    vectors = reducer.transform(vectorizer.transform(both))
+                    for i in range(components):
+                        feats[f"{c}__svd_{i}"] = vectors[:, i]
+                    embedded += 1
+            except ValueError:  # Empty token vocabulary is possible on scrubbed text.
+                pass
+        blocks.append(pd.DataFrame(feats))
+    if not blocks:
+        return train, test
+    added = pd.concat(blocks, axis=1)
+    added = added.loc[:, ~added.columns.duplicated()]
+    added = added.drop(columns=added.columns.intersection(train.columns.union(test.columns)))
+    n = len(train)
+    return (pd.concat([train.drop(columns=dropped), added.iloc[:n].set_axis(train.index)], axis=1),
+            pd.concat([test.drop(columns=dropped), added.iloc[n:].set_axis(test.index)], axis=1))
 
 
-def discover(task_path: Path, *, on_base=None, db_input=None) -> tuple[Task, pd.DataFrame, pd.DataFrame]:
+
+def discover(task_path: Path, *, on_base=None, db_input=None, expand_text=True) -> tuple[Task, pd.DataFrame, pd.DataFrame]:
     task_path = Path(task_path).resolve()
     task_dir = task_path.parent
     text = task_path.read_text(encoding="utf-8")
@@ -248,7 +276,7 @@ def discover(task_path: Path, *, on_base=None, db_input=None) -> tuple[Task, pd.
     elif enabled():
         def checkpoint(train, test, template, tables):
             if on_base is not None:
-                on_base(*discover(task_path, db_input=(train, test, template, tables)))
+                on_base(*discover(task_path, db_input=(train, test, template, tables), expand_text=False))
 
         train, test, db_sample, schema, joins = read_task_tables(
             database_template=sample is None, local_template=sample, on_base=checkpoint)
@@ -286,10 +314,10 @@ def discover(task_path: Path, *, on_base=None, db_input=None) -> tuple[Task, pd.
 
     y = train[target]
     lower = text.lower()
-    says_cls = bool(re.search(r"классификац|classification|класс[аы]?\b", lower))
+    says_cls = bool(re.search(r"классификац|classification", lower))
     says_reg = bool(re.search(r"регресс|regression", lower))
     metric_lines = "\n".join(line for line in text.splitlines()
-                             if re.search(r"основная\s+метрика|primary\s+metric", line, re.I))
+                             if re.search(r"метрик|metric", line, re.I))
     declared_metric = _metric_from_text(metric_lines, None, 0)
     if declared_metric:
         task_type = METRICS[declared_metric].task_type
@@ -332,7 +360,8 @@ def discover(task_path: Path, *, on_base=None, db_input=None) -> tuple[Task, pd.
     value_changes = clean_features(train, test, {id_col, target}, dictionary)
     cleaning = _clean_columns(train, test, skip={id_col, target}, dictionary=dictionary)
     _expand_dates(train, test, skip={id_col, target})
-    _expand_text(train, test, skip={id_col, target})
+    if expand_text:
+        train, test = _expand_text(train, test, skip={id_col, target})
     feature_cols = [c for c in test.columns if c != id_col and c in train.columns]
     cat_cols = []
     for c in feature_cols:
@@ -370,6 +399,11 @@ def profile(task: Task, train: pd.DataFrame, test: pd.DataFrame) -> dict:
             info.update({"min": float(low) if num.notna().any() else None,
                          "max": float(high) if num.notna().any() else None,
                          "zeros_share": round(float((num == 0).mean()), 4)})
+            if len(num) >= 500 and info["nunique"] > 20:
+                q1, q3 = num.quantile([.25, .75]).to_numpy()
+                iqr = q3 - q1
+                if np.isfinite(iqr) and iqr > 0:
+                    info["extreme_tail_share"] = round(float(((num < q1 - 6 * iqr) | (num > q3 + 6 * iqr)).mean()), 4)
             if num.notna().any() and not test_num.empty:
                 info["median_train"] = float(num.median())
                 info["median_test"] = float(test_num.median())

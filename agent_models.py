@@ -168,7 +168,7 @@ class Model:
 
     # --- обучение ---
     def fit(self, X: pd.DataFrame, y, cats: list[str], X_extra: list[pd.DataFrame] = (), seconds: float = 600,
-            n_estimators: int | None = None) -> "Model":
+            n_estimators: int | None = None, stopping_rows=None) -> "Model":
         """Если n_estimators не задан — early stopping на внутреннем куске (10%) обучающей части.
 
         Валидационная выборка хоста в обучении НЕ участвует — иначе её скор оптимистичен.
@@ -199,11 +199,21 @@ class Model:
             if self.task.task_type == "classification" else None
 
         use_es = n_estimators is None and self.family in {"lightgbm", "catboost", "xgboost"}
-        if use_es:
+        if use_es and stopping_rows is not None:
+            tr, es = stopping_rows
+        elif use_es and len(Xp) >= 3:
             strat = y_enc if self.task.task_type == "classification" and np.bincount(y_enc).min() >= 2 else None
-            tr, es = train_test_split(np.arange(len(Xp)), test_size=0.1, random_state=self.seed, stratify=strat)
+            n_stop = max(1, int(np.ceil(.1 * len(Xp))))
+            if strat is not None and min(n_stop, len(Xp) - n_stop) < self.n_classes:
+                strat = None
+            tr, es = train_test_split(np.arange(len(Xp)), test_size=n_stop, random_state=self.seed, stratify=strat)
+            if self.task.task_type == "classification" and len(np.unique(y_enc[tr])) < len(np.unique(y_enc)):
+                tr, es = np.arange(len(Xp)), None
         else:
             tr, es = np.arange(len(Xp)), None
+        if stopping_rows is not None and self.family == "histgb" and n_estimators is None:
+            # sklearn 1.5 has no external validation-set argument for HistGradientBoosting.
+            n_estimators = min(300, int(self.params["max_iter"]))
         w_tr = weights[tr] if weights is not None else None
         getattr(self, f"_fit_{self.family}")(Xp, y_enc, tr, es, w_tr, weights, budget, n_estimators)
         return self
@@ -239,7 +249,7 @@ class Model:
             callbacks.append(lgb.early_stopping(self.patience, verbose=False))
         est.fit(X.iloc[tr], y[tr], callbacks=callbacks, **fit_kw)
         self.model = est
-        self.best_iteration = int(est.best_iteration_ or est.n_estimators) if es is not None else est.n_estimators
+        self.best_iteration = int(est.best_iteration_ or est.booster_.current_iteration())
         self.importance = dict(zip(X.columns, est.booster_.feature_importance("gain").astype(float)))
 
     def _fit_catboost(self, X, y, tr, es, w_tr, w, budget, n_estimators):
@@ -333,18 +343,26 @@ class Model:
     def _fit_linear(self, X, y, tr, es, w_tr, w, budget, n_estimators):
         from sklearn.linear_model import LogisticRegression, Ridge
         from sklearn.pipeline import make_pipeline
-        from sklearn.preprocessing import StandardScaler
+        from sklearn.preprocessing import PolynomialFeatures, StandardScaler
 
         Xn = self._linear_matrix(X, fit=True)
+        preprocessing = [StandardScaler()]
+        if self.params.get("quadratic"):
+            if self.cats or len(X.columns) > 16 or len(X) > 10000:
+                raise ValueError("quadratic linear model requires at most 16 numeric columns and 10000 rows")
+            active = np.any(Xn != Xn[0], axis=0)
+            self._linear_active = active if active.any() else np.ones(Xn.shape[1], dtype=bool)
+            Xn = Xn[:, self._linear_active]
+            preprocessing += [PolynomialFeatures(2, include_bias=False), StandardScaler()]
         if self.task.task_type == "classification":
-            est = make_pipeline(StandardScaler(), LogisticRegression(C=self.params.get("C", 1.0), max_iter=500))
+            est = make_pipeline(*preprocessing, LogisticRegression(C=self.params.get("C", 1.0), max_iter=500))
             est.fit(Xn[tr], y[tr], logisticregression__sample_weight=w_tr)
         else:
-            est = make_pipeline(StandardScaler(), Ridge(alpha=self.params.get("alpha", 1.0)))
+            est = make_pipeline(*preprocessing, Ridge(alpha=self.params.get("alpha", 1.0)))
             est.fit(Xn[tr], y[tr])
         self.model = est
         self.best_iteration = None
-        coef = np.abs(est[-1].coef_).reshape(-1, Xn.shape[1]).mean(axis=0)
+        coef = np.atleast_2d(np.abs(est[-1].coef_)).mean(axis=0)
         self.importance = {f"lin_{i}": float(v) for i, v in enumerate(coef)}
 
     def _codes(self, X):
@@ -390,6 +408,8 @@ class Model:
             Xp = self._numeric_matrix(Xp)
         elif self.family == "linear":
             Xp = self._linear_matrix(Xp)
+            if hasattr(self, "_linear_active"):
+                Xp = Xp[:, self._linear_active]
         if self.task.task_type == "classification":
             proba = self.model.predict_proba(Xp)
             full = np.zeros((len(X), self.n_classes))
@@ -446,7 +466,7 @@ def valid_params(family: str) -> set[str]:
 
         names |= set(inspect.signature(ExtraTreesRegressor.__init__).parameters)
     elif family == "linear":
-        names |= {"alpha", "C"}
+        names |= {"alpha", "C", "quadratic"}
     names -= {"self", "kwargs"}
     _VALID_PARAMS[family] = names
     return names

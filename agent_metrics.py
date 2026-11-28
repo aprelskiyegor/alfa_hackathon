@@ -42,7 +42,25 @@ def _auc(y, proba, classes):
     return float(skm.roc_auc_score(y, proba, labels=classes, multi_class="ovr", average="macro"))
 
 
+def _log_loss(y, proba, classes):
+    # sklearn expects columns in sorted-label order, even with labels= supplied.
+    order = np.argsort(classes)
+    return float(skm.log_loss(y, np.clip(np.asarray(proba)[:, order], 1e-15, 1),
+                              labels=np.asarray(classes)[order]))
+
+
+def _quadratic_kappa(y, proba, classes):
+    # Keep model columns in their original order. Only the metric needs ordinal order.
+    try:
+        ordered = sorted(classes, key=float)
+    except ValueError:
+        ordered = classes
+    labels = np.asarray(classes)[np.argmax(proba, axis=1)]
+    return float(skm.cohen_kappa_score(y, labels, labels=ordered, weights="quadratic"))
+
+
 METRICS = {
+    "qwk": Metric("qwk", "classification", True, _quadratic_kappa),
     "rmse": Metric("rmse", "regression", False, _rmse),
     "rmsle": Metric("rmsle", "regression", False, _rmsle),
     "mae": Metric("mae", "regression", False, lambda y, p: float(skm.mean_absolute_error(y, p))),
@@ -60,7 +78,7 @@ METRICS = {
                                 lambda y, pr, c: float(skm.average_precision_score(np.asarray(y) == c[1], pr[:, 1]))),
     "roc_auc": Metric("roc_auc", "classification", True, _auc),
     "log_loss": Metric("log_loss", "classification", False,
-                       lambda y, pr, c: float(skm.log_loss(y, np.clip(pr, 1e-15, 1), labels=c))),
+                       _log_loss),
 }
 
 

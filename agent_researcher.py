@@ -93,7 +93,7 @@ def _canonical_params(family: str, params: dict, task) -> dict:
 
     defaults = dict(DEFAULTS.get(family, {}))
     if family == "linear":  # alpha — только регрессия, C — только классификация
-        params = {k: v for k, v in params.items() if k == ("alpha" if task.task_type == "regression" else "C")}
+        params = {k: v for k, v in params.items() if k in {"quadratic", "alpha" if task.task_type == "regression" else "C"}}
     implicit = {"catboost": {"l2_leaf_reg": 3, "random_strength": 1}, "lightgbm": {"min_child_weight": 1e-3},
                 "xgboost": {"reg_lambda": 1.0, "gamma": 0.0}}.get(family, {})
     out = {}
@@ -111,6 +111,7 @@ SYSTEM_PROMPT = """Ты — ведущий ML-исследователь в ав
 Твоя работа — цикл AutoResearch: посмотреть, ПОЧЕМУ текущая лучшая модель ошибается (диагностика ниже), сформулировать проверяемые гипотезы и описать эксперименты.
 
 Как думать:
+- Если tuning_plateau=true, предложи проверку признаков, среза ошибки или другого семейства по данным диагностики.
 - Сначала прочитай host_findings: это факты, которые хост уже проверил (схема валидации, ключи сущностей, сдвиг).
 - Начинай с диагностики: какие сегменты/классы дают основную ошибку, есть ли смещение (mean_residual), недопрогноз хвостов, путаница классов, переобучение (train_part_score vs valid_score), сдвиг train/test.
 - Каждая гипотеза должна опираться на конкретный факт из диагностики или профиля и менять ОДНУ понятную вещь относительно лучшей модели (признаки ИЛИ модель ИЛИ таргет ИЛИ веса). Так результат интерпретируем.
@@ -228,7 +229,10 @@ class LLMResearcher:
 
     def _chat(self, messages):
         started = time.time()
-        text = self.llm.chat(messages, schema=proposal_json_schema())
+        # Hosted Qwen has been observed to omit required operation arguments under json_schema.
+        hosted_qwen = self.llm.provider != "ollama" and "qwen" in self.llm.model.lower()
+        schema = None if hosted_qwen and os.getenv("AGENT_STRUCTURED") != "1" else proposal_json_schema()
+        text = self.llm.chat(messages, schema=schema)
         if self.run_dir is not None:
             record = {"seconds": round(time.time() - started, 1), "prompt_chars": sum(len(m["content"]) for m in messages),
                       "prompt_tokens": self.llm.last_prompt_tokens, "request": messages[-1]["content"], "response": text}
@@ -267,7 +271,8 @@ class LLMResearcher:
             "host_findings": state.get("host_findings", []),
             "task": state["task"], "task_description": state["description"][:4000],
             "data_profile": _compact_profile(state["profile"]), "validation": state["validation"],
-            "train_test_shift": state["shift"],
+            "train_test_shift": state["shift"], "tuning_plateau": state.get("tuning_plateau", False),
+            "prior_validation": state.get("prior_validation"),
             "history": _compact_history(state["history"], state["task"]["maximize"]),
             "history_note": f"показаны лучшие и последние опыты из {len(state['history'])}; applied — что опыт "
                             "РЕАЛЬНО изменил (если там nothing/0 новых столбцов — гипотеза не была проверена)",
@@ -312,6 +317,28 @@ class OfflineResearcher:
         def add(hypothesis, spec, strong=False):
             plan.append((hypothesis, spec, strong))
 
+        if task.metric == "mae" and task.task_type == "regression":
+            add("Проверить условную медиану: LightGBM с абсолютной ошибкой на тех же фолдах",
+                {"family": "lightgbm", "params": {"objective": "regression_l1", "metric": "l1"}},
+                strong=True)
+
+        if best and state.get("validation", {}).get("kind") == "time":
+            clock = (state["validation"].get("column") or "").removesuffix("__ts_days")
+            calendar = [
+                {"op": "cyclic", "cols": [f"{clock}__{unit}"], "period": size}
+                for unit, size in (("hour", 24), ("dow", 7), ("month", 12))
+                if 4 <= prof["features"].get(f"{clock}__{unit}", {}).get("nunique", 0) <= size
+            ]
+            if calendar:
+                add("Проверить плавное представление календарного цикла через синус и косинус",
+                    {"extends_best": True, "features": calendar})
+
+        extreme = [c for c, stat in prof["features"].items()
+                   if 0.005 <= stat.get("extreme_tail_share", 0) <= 0.05]
+        if best and extreme:
+            add("У небольшого числа наблюдений крайние значения: сравнить клиппинг на тех же фолдах",
+                {"extends_best": True, "features": [{"op": "clip_quantiles", "cols": extreme[:5]}]})
+
         for join in prof.get("database_joins", []):
             columns = join.get("feature_columns", [])
             if columns and best:
@@ -345,9 +372,12 @@ class OfflineResearcher:
 
         if state.get("validation", {}).get("kind") == "time":
             features = prof["features"]
-            hour = next((c for c in ("hr", "hour") if 2 <= features.get(c, {}).get("nunique", 0) <= 24), None)
-            day = next((c for c in ("workingday", "is_workday", "weekday", "day_of_week")
-                        if 2 <= features.get(c, {}).get("nunique", 0) <= 7), None)
+            clock = state["validation"].get("column") or ""
+            date = clock.removesuffix("__ts_days")
+            hour_names = (f"{date}__hour", "hour", "hour_of_day", "hr")
+            day_names = (f"{date}__dow", "weekday", "day_of_week", "is_workday", "workingday")
+            hour = next((c for c in hour_names if 2 <= features.get(c, {}).get("nunique", 0) <= 24), None)
+            day = next((c for c in day_names if 2 <= features.get(c, {}).get("nunique", 0) <= 7), None)
             if hour and day:
                 segment = next((s for s in difficult_segments if s["feature"] == hour), None)
                 evidence = (f"{hour}={segment['value']}: доля ошибки выше доли строк "
@@ -362,6 +392,10 @@ class OfflineResearcher:
             # бюджете и 10 фолдах маленьких данных до неё не доходило.
             add("линейная модель (Ridge / логистическая регрессия): проверка, не линейна ли зависимость",
                 {"extends_best": True, "family": "linear"}, strong=strong)
+
+        if not task.cat_cols and 1 <= len(task.feature_cols) <= 16 and prof.get("train_rows", 0) <= 10000:
+            add("Проверить квадратичные зависимости и взаимодействия на малом числовом наборе",
+                {"family": "linear", "params": {"quadratic": True}}, strong=True)
 
         for key in prof.get("entity_keys", []):
             add(f"кандидат в группирующий ключ {key['cols']} покрывает {key['test_rows_with_known_key']:.0%} test: "
@@ -467,12 +501,16 @@ class OfflineResearcher:
         best = (state.get("best") or {}).get("spec") or {}
         rng = np.random.default_rng(len(state.get("seen_specs", ())) + 7)
         weights = []
+        family_leaders = {}
+        chooser = max if self.task.maximize else min
         for family in self.SPACE:
             attempts = [h for h in state.get("history", []) if (h.get("spec") or {}).get("family") == family]
-            scores = [h["score"] for h in attempts if h.get("status") == "ok" and h.get("score") is not None]
+            valid = [h for h in attempts if h.get("status") == "ok" and h.get("score") is not None]
+            leader = chooser(valid, key=lambda h: h["score"]) if valid else None
+            if leader:
+                family_leaders[family] = leader["spec"]
             cost = sum(h.get("seconds") or 0 for h in attempts)
-            chooser = max if self.task.maximize else min
-            distance = abs(chooser(scores) - state["best"]["score"]) if scores and state.get("best") else 0
+            distance = abs(leader["score"] - state["best"]["score"]) if leader and state.get("best") else 0
             scale = max(abs((state.get("best") or {}).get("score", 0)), 1e-6)
             weights.append(1 / ((1 + cost / 60) ** 0.5 * (1 + distance / scale)))
         weights = np.asarray(weights) / sum(weights)
@@ -482,20 +520,41 @@ class OfflineResearcher:
             if family not in self.SPACE:
                 family = "lightgbm"
             space = self.SPACE[family]
-            keys = rng.choice(list(space), size=min(3, len(space)), replace=False)
+            base = family_leaders.get(family)
+            keys = rng.choice(list(space), size=min(1 if base and i % 2 == 0 else 3, len(space)), replace=False)
             params = {str(k): self._sample(rng, space[k]) for k in keys}
-            spec = {"extends_best": True, "family": family, "params": params}
-            if family == best.get("family"):
-                spec["params"] = {**best.get("params", {}), **params}
+            spec = ({"extends_best": True, "family": family, "params": params} if base is None
+                    else {**base, "params": {**base.get("params", {}), **params}})
             moves.append((f"тюнинг {family}: {params}", spec, False))
         return moves
+
+    def _plateau_moves(self, state):
+        best = state.get("best") or {}
+        spec = best.get("spec") or {}
+        diag = best.get("diagnostics") or {}
+        features = self.profile["features"]
+        if not spec:
+            return []
+        variants = []
+        unused = [c for c in diag.get("zero_importance_features", []) if c in features]
+        if 2 <= len(unused) < len(features):
+            variants.append(("Плато: проверить компактную модель без блока признаков с нулевой важностью",
+                             {"extends_best": True, "features": [{"op": "drop", "cols": unused[:15]}]}, False))
+        eligible = [c for c, info in features.items() if info.get("dtype") != "category"
+                    and info.get("nunique", 0) >= 30]
+        chosen = [c for c in diag.get("feature_importance_top", {}) if c in eligible][:3]
+        if chosen:
+            variants.append(("Плато: проверить квантильные интервалы для важных числовых признаков",
+                             {"extends_best": True, "features": [{"op": "bin", "cols": chosen, "q": 12}]}, False))
+        return variants
 
     def propose(self, state: dict, strong_only: bool = False) -> dict:
         out = []
         best_spec = (state.get("best") or {}).get("spec")
         plan = self._plan(state)
-        if not strong_only and state.get("allow_offline_tuning", True):
-            plan = plan + self._tuning_moves(state, n=8)
+        if not strong_only:
+            plan += (self._tuning_moves(state, n=8) if state.get("allow_offline_tuning", True)
+                     else self._plateau_moves(state))
         for hypothesis, spec, strong in plan:
             if strong_only and not strong:
                 continue

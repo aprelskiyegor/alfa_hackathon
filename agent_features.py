@@ -26,6 +26,8 @@ OPS_DOC = {
     "product": '{"op":"product","pairs":[["a","b"],...]} — a*b',
     "row_stats": '{"op":"row_stats","cols":[...],"name":"temps","stats":["mean","std","min","max"]} — статистики по строке для группы похожих столбцов',
     "combine": '{"op":"combine","cols":["a","b"]} — новая категория как конкатенация категорий',
+    "cyclic": '{"op":"cyclic","cols":[...],"period":24} — sin/cos для известного календарного периода',
+    "clip_quantiles": '{"op":"clip_quantiles","cols":[...]} — ограничить экстремумы по квантилям fit',
     "bin": '{"op":"bin","cols":[...],"q":10} — квантильная дискретизация',
     "custom": '{"op":"custom","code":"def transform(df):\\n    df[\'new\'] = ...\\n    return df"} — произвольный pandas/numpy код; df — train+test без таргета',
 }
@@ -65,7 +67,7 @@ def _existing(df, cols):
     return list(cols)
 
 
-FIT_DEPENDENT_OPS = {"freq_encode", "group_stats", "bin"}
+FIT_DEPENDENT_OPS = {"freq_encode", "group_stats", "bin", "clip_quantiles"}
 
 
 def apply_ops(df: pd.DataFrame, cat_cols: list[str], ops: list[dict], *, fit_rows=None) -> tuple[pd.DataFrame, list[str]]:
@@ -152,6 +154,24 @@ def apply_ops(df: pd.DataFrame, cat_cols: list[str], ops: list[dict], *, fit_row
             new = "__".join(cols)
             df[new] = df[cols].astype(str).agg("|".join, axis=1)
             cats.append(new)
+        elif kind == "cyclic":
+            period = op.get("period")
+            if isinstance(period, bool) or not isinstance(period, (int, float)) or not np.isfinite(period) or period <= 1:
+                raise ValueError("cyclic: period должен быть конечным числом больше 1")
+            for c in _existing(df, op["cols"]):
+                angle = _num(df, c) * (2 * np.pi / period)
+                df[f"{c}__sin"] = np.sin(angle)
+                df[f"{c}__cos"] = np.cos(angle)
+        elif kind == "clip_quantiles":
+            for c in _existing(df, op["cols"]):
+                if c in cats:
+                    raise ValueError("clip_quantiles применяется к числовым признакам")
+                values = _num(df, c).replace([np.inf, -np.inf], np.nan)
+                fit = values.iloc[fit_rows].dropna()
+                if len(fit) >= 30:
+                    lo, hi = fit.quantile([.01, .99]).to_numpy()
+                    if lo < hi:
+                        df[c] = values.clip(lo, hi)
         elif kind == "bin":
             for c in _existing(df, op["cols"]):
                 values = _num(df, c).replace([np.inf, -np.inf], np.nan)

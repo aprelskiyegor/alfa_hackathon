@@ -15,8 +15,12 @@ def enrich(train, test, tables, read, *, excluded, foreign_keys=None):
     time_columns = [c for c in sorted(shared) if test_key_types.get(c) in _TIME_TYPES - {"date"}]
     report = []
     foreign_keys = foreign_keys or {}
+    train_only = set(train.columns) - set(test.columns)
     for relation, columns in tables.items():
         if relation[1] in {"train", "test", "sample_submission", "data_dictionary"}:
+            continue
+        if train_only & columns.keys():
+            report.append({"relation": relation, "status": "contains_train_only_columns"})
             continue
         keys = [c for c in sorted(shared & columns.keys()) if c.endswith("_id")
                 and columns[c] in {"text", "character varying", "character", "bigint", "integer", "smallint"}

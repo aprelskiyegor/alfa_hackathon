@@ -73,7 +73,7 @@ class ExperimentDraft(BaseModel):
     model_config = ConfigDict(extra="ignore")
     hypothesis: str = ""
     expected: str = ""
-    spec: dict = Field(default_factory=dict)
+    spec: dict = Field(min_length=1)
 
 
 class Proposal(BaseModel):
@@ -92,6 +92,37 @@ def proposal_json_schema() -> dict:
         "remove_features": {"type": "array", "items": {"type": "object"}},
     })
     defs = {**schema.pop("$defs", {}), **spec_schema.pop("$defs", {})}
+    feature = defs["FeatureOp"]
+    fields = feature["properties"]
+    fields["op"]["enum"] = [op for op in fields["op"]["enum"] if op != "custom"]
+    text = {"type": "string"}
+    names = {"type": "array", "items": text}
+    fields.update({
+        "cols": names, "pairs": {"type": "array", "items": names},
+        "by": {"anyOf": [text, names]}, "stats": names,
+        "q": {"type": "integer"}, "period": {"type": "number"},
+        "name": text, "age_col": text, "max_hours": {"type": "number"},
+        "smoothing": {"type": "number"},
+        "values": {"type": "array", "items": {"anyOf": [text, {"type": "number"}, {"type": "boolean"}]}},
+    })
+    required_args = {
+        "ratio": ["pairs"], "diff": ["pairs"], "product": ["pairs"],
+        "cyclic": ["cols", "period"], "group_stats": ["cols", "by"],
+        "mask_stale": ["cols", "age_col", "max_hours"], "missing_flags": [],
+    }
+    optional_args = {
+        "target_encode": ["smoothing"], "group_stats": ["stats"],
+        "row_stats": ["name", "stats"], "bin": ["q"], "to_nan": ["values"], "missing_flags": ["cols"],
+    }
+    variants = []
+    for op in fields["op"]["enum"]:
+        required = required_args.get(op, ["cols"])
+        properties = {arg: fields[arg] for arg in required + optional_args.get(op, [])}
+        variants.append({"type": "object", "properties": {"op": {"type": "string", "enum": [op]}, **properties},
+                         "required": ["op", *required], "additionalProperties": False})
+    defs["FeatureOp"] = {"anyOf": variants}
+    spec_schema["required"] = ["family", "features"]
+    spec_schema["properties"]["remove_features"]["items"] = {"$ref": "#/$defs/FeatureOp"}
     defs["ExperimentSpec"] = spec_schema
     defs["ExperimentDraft"]["properties"]["spec"] = {"$ref": "#/$defs/ExperimentSpec"}
     schema["$defs"] = defs

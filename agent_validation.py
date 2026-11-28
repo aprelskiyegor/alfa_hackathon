@@ -8,16 +8,20 @@
 from __future__ import annotations
 
 import os
+import re
 
 import numpy as np
 import pandas as pd
-from sklearn.model_selection import RepeatedKFold, RepeatedStratifiedKFold, StratifiedKFold, train_test_split
+from sklearn.model_selection import GroupShuffleSplit, RepeatedKFold, RepeatedStratifiedKFold, StratifiedKFold, train_test_split
 
 
 def _time_like_column(train: pd.DataFrame, test: pd.DataFrame, cols: list[str]) -> tuple[str, pd.Series] | None:
     """Ищем столбец, где все значения test строго больше всех значений train."""
     best = None
     for col in cols:
+        if not re.search(r"date|time|дата|время|__ts_days$|(?:^|_)(?:year|month|week|period|ts|dt)(?:$|_)",
+                         col, re.I):
+            continue
         tr, te = train[col], test[col]
         values_tr = pd.to_numeric(tr, errors="coerce")
         values_te = pd.to_numeric(te, errors="coerce")
@@ -36,8 +40,10 @@ def _time_like_column(train: pd.DataFrame, test: pd.DataFrame, cols: list[str]) 
         later = values_te.min() > values_tr.max() or (values_te.min() >= values_tr.max() and values_te.quantile(0.05) > values_tr.quantile(0.95))
         if later and values_tr.nunique() > 1:
             share = values_tr.nunique() / len(values_tr)
-            if best is None or share < best[2]:
-                best = (col, values_tr, share)
+            # Prefer the actual event timestamp over calendar fragments such as month.
+            rank = (not col.endswith("__ts_days"), share)
+            if best is None or rank < best[2]:
+                best = (col, values_tr, rank)
     return (best[0], best[1]) if best else None
 
 
@@ -50,6 +56,43 @@ def _take_periods(values: pd.Series, upper, share: float, n: int):
     position = np.searchsorted(counts.cumsum().to_numpy(), share * n)
     return counts.index[min(position, len(counts) - 1)]
 
+
+
+def _cold_entity_folds(task, train, test, seed, valid_frac, n_folds):
+    """Use disjoint groups when test consists almost entirely of new repeated entities."""
+    if len(test) < 5:
+        return None
+    candidates = []
+    for column in task.feature_cols:
+        if not re.search(r"(?:^|_)(?:id|key|group|entity|uid)(?:$|_)", column, re.I):
+            continue
+        left, right = train[column], test[column].dropna()
+        groups = left.nunique()
+        if left.isna().any() or len(right) < 0.95 * len(test) or not 5 <= groups <= len(left) / 3:
+            continue
+        if right.nunique() < 3 or right.isin(left.unique()).mean() > 0.05:
+            continue
+        candidates.append((groups, column))
+    for _, column in sorted(candidates, reverse=True):
+        groups = train[column]
+        splitter = GroupShuffleSplit(max(10, 4 * n_folds), test_size=valid_frac, random_state=seed)
+        all_classes = train[task.target].nunique()
+        folds = []
+        for fit, valid in splitter.split(train, groups=groups):
+            if len(fit) < .3 * len(train) or not .05 * len(train) <= len(valid) <= .5 * len(train):
+                continue
+            if task.task_type == "classification" and min(
+                    train[task.target].iloc[fit].nunique(), train[task.target].iloc[valid].nunique()) != all_classes:
+                continue
+            if not any(np.array_equal(valid, previous) for _, previous in folds):
+                folds.append((fit, valid))
+            if len(folds) >= n_folds:
+                break
+        if len(folds) >= min(2, n_folds):
+            return {"kind": "group_holdout", "column": None, "group_column": column, "folds": folds,
+                    "fit_idx": folds[0][0], "valid_idx": folds[0][1],
+                    "note": f"Проверка на новых сущностях по {column}: {len(folds)} фолд(а) без общих групп"}
+    return None
 
 
 def choose_split(task, train: pd.DataFrame, test: pd.DataFrame, seed: int = 42, valid_frac: float = 0.2,
@@ -82,6 +125,9 @@ def choose_split(task, train: pd.DataFrame, test: pd.DataFrame, seed: int = 42, 
             return {"kind": "time", "column": col, "folds": folds, "fit_idx": folds[0][0], "valid_idx": folds[0][1],
                     "note": (f"test целиком позже train по '{col}' (test.min > train.max) — валидация «обучение на прошлом, "
                              f"проверка на следующем периоде», {len(folds)} фолд(а) ({periods}); случайный holdout был бы слишком оптимистичен")}
+    grouped = _cold_entity_folds(task, train, test, seed, valid_frac, max(1, n_folds))
+    if grouped is not None:
+        return grouped
     small = os.getenv("AGENT_SMALL_DATA_CV", "1") != "0" and n < 10000
     if small:
         # Маленькие данные: holdout 20% — это ~100 строк, разница моделей тонет в шуме (на 455 строках
@@ -106,6 +152,32 @@ def choose_split(task, train: pd.DataFrame, test: pd.DataFrame, seed: int = 42, 
     kind = ("stratified_" if stratify is not None else "random_") + "holdout" + (f"_x{n_folds}" if n_folds > 1 else "")
     return {"kind": kind, "column": None, "folds": folds, "fit_idx": folds[0][0], "valid_idx": folds[0][1],
             "note": f"{kind}: явного временного сдвига test относительно train не найдено"}
+
+
+def stopping_split(y, *, times=None, groups=None, seed=42, classification=False):
+    """Select an inner window/group split using only rows of the outer fit set."""
+    if times is None and groups is None:
+        raise ValueError("A time or group column is required")
+    rows = np.arange(len(y))
+    if len(rows) < 10:
+        return rows, None
+    if times is not None:
+        times = np.asarray(times, dtype=float)
+        known = np.isfinite(times)
+        counts = pd.Series(times[known]).value_counts().sort_index(ascending=False)
+        if len(counts) < 2:
+            return rows, None
+        cut = counts.index[min(len(counts) - 2, counts.cumsum().searchsorted(.1 * known.sum()))]
+        choices = [(rows[known & (times < cut)], rows[known & (times >= cut)])]
+    elif pd.Series(groups).nunique() >= 3:
+        choices = GroupShuffleSplit(10, test_size=.2, random_state=seed).split(rows, groups=groups)
+    else:
+        return rows, None
+    for fit, stop in choices:
+        if len(fit) >= len(rows) / 2 and len(stop) >= 2 and (
+                not classification or len(np.unique(np.asarray(y)[fit])) == len(np.unique(y))):
+            return fit, stop
+    return rows, None
 
 
 def adversarial_check(task, train: pd.DataFrame, test: pd.DataFrame, seed: int = 42, n_jobs: int = 8,
