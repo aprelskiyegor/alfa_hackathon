@@ -94,6 +94,7 @@ class Prepared:
     aspects: list
     leader_at_request: str | None
     change: dict = field(default_factory=dict)
+    queued_at: float = field(default_factory=time.time)
 
 
 def _op_key(op: dict) -> str:
@@ -111,31 +112,85 @@ def change_aspects(role: str, change: dict, base_spec: dict) -> list[str]:
     out = []
     family_changed = "family" in change and change["family"] != base_spec.get("family")
     if family_changed:
-        out.append(f"family {base_spec.get('family')}->{change['family']}")
+        extra = [f"{k}={change[k]}" for k in ("target_transform", "offset") if change.get(k) not in (None, "")]
+        out.append(f"family {base_spec.get('family')}->{change['family']}" + (f" ({', '.join(extra)})" if extra else ""))
     if change.get("params") and not family_changed:
         out.append("params " + ",".join(sorted(change["params"])))
     for key in ("target_transform", "offset", "class_weight", "early_stopping_rounds"):
+        if family_changed and key in ("target_transform", "offset"):
+            continue  # часть смены семейства
         if key in change and change[key] != base_spec.get(key, {"early_stopping_rounds": 100}.get(key, "none")):
             out.append(f"{key}->{change[key]}")
     return out
 
 
-def split_change(role: str, change: dict, base_spec: dict) -> list[dict]:
-    """Изменение из нескольких аспектов -> отдельные изменения по одному аспекту (каждое — свой опыт).
-    Смена семейства идёт вместе со своими params: это один аспект."""
+def _op_inputs(op: dict) -> set[str]:
+    cols = set()
+    for key in ("cols", "by"):
+        v = op.get(key) or []
+        cols.update(v if isinstance(v, list) else [v])
+    for pair in op.get("pairs") or []:
+        if isinstance(pair, (list, tuple)):
+            cols.update(pair)
+    return {str(c) for c in cols}
+
+
+def _op_outputs(op: dict, sample, cat_cols, base_ops) -> set[str]:
+    """Столбцы, которые операция создаёт поверх базы (по пробному применению на маленьком срезе)."""
+    if sample is None:
+        return set()
+    from agent_features import apply_ops
+
+    plain = [o for o in base_ops if o.get("op") not in TARGET_OPS_DOC and o.get("op") != "drop"]
+    try:
+        before, _ = apply_ops(sample, cat_cols, plain)
+        after, _ = apply_ops(before, cat_cols, [op] if op.get("op") not in TARGET_OPS_DOC else [])
+    except Exception:  # noqa: BLE001 — ошибку покажет build_spec
+        return set()
+    return set(after.columns) - set(before.columns)
+
+
+def split_change(role: str, change: dict, base_spec: dict, sample=None, cat_cols=()) -> list[dict]:
+    """Изменение из нескольких НЕЗАВИСИМЫХ аспектов -> отдельные опыты. Зависимые идут вместе одним опытом:
+    - data: операция, читающая столбец, который создаёт другая добавляемая операция (combine -> target_lag по нему);
+    - model: смена семейства вместе со своими params и преобразованием таргета/offset («XGBoost с log1p таргета» —
+      одна гипотеза, а не две разных)."""
     if role == "data":
         have = {_op_key(op) for op in base_spec.get("features", [])}
-        out = [{"features": [op]} for op in change.get("features") or [] if isinstance(op, dict) and _op_key(op) not in have]
-        out += [{"remove_features": [op]} for op in change.get("remove_features") or []
-                if isinstance(op, dict) and _op_key(op) in have]
+        added = [op for op in change.get("features") or [] if isinstance(op, dict) and _op_key(op) not in have]
+        removed = [op for op in change.get("remove_features") or [] if isinstance(op, dict) and _op_key(op) in have]
+        base_ops = list(base_spec.get("features", []))
+        outputs = [_op_outputs(op, sample, cat_cols, base_ops + added[:i]) for i, op in enumerate(added)]
+        group = list(range(len(added)))  # union-find по зависимостям «вход одной = выход другой»
+
+        def root(i):
+            while group[i] != i:
+                i = group[i]
+            return i
+
+        for i, op in enumerate(added):
+            for j in range(i):
+                if _op_inputs(op) & outputs[j]:
+                    group[root(i)] = root(j)
+        parts: dict[int, list] = {}
+        for i, op in enumerate(added):
+            parts.setdefault(root(i), []).append(op)
+        out = [{"features": ops} for ops in parts.values()]
+        out += [{"remove_features": [op]} for op in removed]
         return out
     out = []
     family_changed = "family" in change and change["family"] != base_spec.get("family")
     if family_changed:
-        out.append({"family": change["family"], **({"params": change["params"]} if change.get("params") else {})})
+        part = {"family": change["family"]}
+        for key in ("params", "target_transform", "offset"):
+            if change.get(key) not in (None, {}, ""):
+                part[key] = change[key]
+        out.append(part)
     elif change.get("params"):
         out.append({"params": change["params"]})
     for key in ("target_transform", "offset", "class_weight", "early_stopping_rounds"):
+        if family_changed and key in ("target_transform", "offset"):
+            continue
         if key in change and change[key] != base_spec.get(key, {"early_stopping_rounds": 100}.get(key, "none")):
             out.append({key: change[key]})
     return out
@@ -173,14 +228,50 @@ def build_spec(agent, role: str, change: dict, base_spec: dict) -> dict:
     if json.dumps(spec, sort_keys=True) == json.dumps(base_spec, sort_keys=True):
         raise ProposalError("invalid_spec", "спецификация совпадает с базой: изменение ничего не меняет")
     plain, target_ops = split_target_ops(spec.get("features"))
-    missing = sorted({c for op in target_ops for c in op.get("cols") or [] if c not in agent.all_X.columns})
-    if missing:  # target_encode/target_lag не проходят пробное применение — столбцы проверяем отдельно (exp_073: 'id')
-        raise ProposalError("invalid_spec", f"{target_ops[0].get('op')}: нет столбцов {missing}")
-    try:  # столбцы и параметры операций — на маленьком срезе, до обучения
-        apply_ops(agent.all_X.head(200), task.cat_cols, plain)
+    plain_no_drop = [op for op in plain if op.get("op") != "drop"]
+    try:  # вся цепочка в порядке исполнения, на маленьком срезе, до обучения
+        probe, _ = apply_ops(agent.all_X.head(200), task.cat_cols, plain_no_drop)
     except Exception as exc:  # noqa: BLE001
         raise ProposalError("invalid_spec", f"операции признаков не применяются: {type(exc).__name__}: {exc}"[:300]) from None
+    # Ключи target_encode/target_lag проверяем ПОСЛЕ цепочки: столбец может создать предыдущий combine
+    # (раньше такой лаг отклонялся), а несуществующий 'id' (exp_073) — отклоняется до обучения.
+    for op in target_ops:
+        missing = [c for c in op.get("cols") or [] if c not in probe.columns]
+        if missing:
+            raise ProposalError("invalid_spec", f"{op.get('op')}: нет столбцов {missing} (в т.ч. после операций признаков)")
+        cols = list(op.get("cols") or [])
+        if cols and all(c in agent.all_X.columns for c in cols):
+            key = agent.all_X.iloc[:agent.n_train][cols].astype(str).agg("|".join, axis=1) if len(cols) > 1 \
+                else agent.all_X.iloc[:agent.n_train][cols[0]].astype(str)
+            if key.nunique() >= 0.95 * agent.n_train:
+                raise ProposalError("invalid_spec", f"{op.get('op')}: ключ {cols} почти уникален для каждой строки train — "
+                                                    "истории у сущности нет, признак будет пустым")
+    _check_model_compat(agent, spec)
     return spec
+
+
+def _check_model_compat(agent, spec: dict) -> None:
+    """Семейство, параметры, функция потерь и преобразование таргета должны быть совместимы с задачей и данными."""
+    task = agent.task
+    if task.task_type != "regression":
+        return
+    import pandas as pd
+
+    y = pd.to_numeric(agent.y, errors="coerce")
+    y_min = float(y.min()) if len(y) else 0.0
+    tt = spec.get("target_transform") or "none"
+    need = {"log1p": (y_min > -1, "log1p требует таргет > -1"), "sqrt": (y_min >= 0, "sqrt требует таргет ≥ 0"),
+            "gamma": (y_min > 0, "gamma требует таргет > 0")}
+    if tt in need and not need[tt][0]:
+        raise ProposalError("invalid_spec", f"{need[tt][1]}, а минимум таргета {y_min:.4g}")
+    params = spec.get("params") or {}
+    loss = str(params.get("objective") or params.get("loss") or params.get("loss_function") or "").lower()
+    if any(w in loss for w in ("poisson", "gamma", "tweedie")):
+        if y_min < 0 or ("gamma" in loss and y_min <= 0):
+            raise ProposalError("invalid_spec", f"функция потерь {loss} требует неотрицательный (gamma — положительный) таргет")
+        if tt != "none":
+            raise ProposalError("invalid_spec", f"функция потерь {loss} вместе с target_transform={tt}: таргет преобразуется "
+                                                "дважды — выбери одно")
 
 
 # ---------------------------------------------------------------- портфель баз
@@ -341,6 +432,9 @@ class Request:
     started_at: list = field(default_factory=lambda: [None])
     abandoned: bool = False
     researcher: object = None
+    reserved: int = 4  # мест в очереди под исполняемые опыты этого ответа (после разбиения)
+    used: int = 0
+    status: str = "sent"  # конечный статус: ok / timeout / llm_error / invalid_response / abandoned_at_stop / late_answer
 
 
 # ---------------------------------------------------------------- поиск
@@ -387,6 +481,7 @@ class MultiAgentSearch:
         # (роль, база) -> номер запроса роли, до которого база для неё закрыта: ответ был почти из одних повторов
         self.cooldown: dict[tuple[str, str], int] = {}
         self.dup_share = float(os.getenv("AGENT_DUP_SHARE", 0.75))
+        self.dispatch_turn = 0  # чья очередь первой отправлять запрос: роли чередуются
         self.family_gap = float(os.getenv("AGENT_FAMILY_GAP", 0.05))  # последние отклонения роли с причиной — уходят ей в контекст
 
     # ---------- журнал ----------
@@ -627,8 +722,7 @@ class MultiAgentSearch:
 
     # ---------- выбор фокуса ----------
     def _focus(self, role: str, bases: list[dict]) -> dict | None:
-        n = self.role_stats[role]["requests"]
-        open_ = [b for b in bases if (role, b["id"]) not in self.stopped and self.cooldown.get((role, b["id"]), -1) <= n]
+        open_ = [b for b in bases if (role, b["id"]) not in self.stopped and not self._cooling(role, b["id"])]
         if not open_:
             return None
         fresh = [b for b in open_ if not self.portfolio.exhausted(b["id"])] or open_
@@ -648,32 +742,61 @@ class MultiAgentSearch:
         return fresh[self.focus_turn[role] % len(fresh)]
 
     # ---------- запросы ----------
+    def _cooling(self, role: str, base_id: str) -> bool:
+        """База закрыта для роли после ответа из повторов: до N-го запроса роли ИЛИ до момента времени —
+        что раньше. Раньше пауза мерилась только числом запросов и не истекала, если у роли не было других баз."""
+        until = self.cooldown.get((role, base_id))
+        if until is None:
+            return False
+        until_request, until_time = until if isinstance(until, tuple) else (until, float("inf"))
+        return self.role_stats[role]["requests"] < until_request and time.time() < until_time
+
+    def _llm_seconds(self) -> float:
+        times = self.agent.llm_seconds[-10:]
+        return float(np.median(times)) if times else 30.0
+
+    def _free_slots(self) -> int:
+        """Мест в очереди с учётом мест, зарезервированных под ответы в пути (после разбиения на опыты)."""
+        reserved = sum(max(0, r.reserved - r.used) for r in self.inflight.values())
+        return self.queue_size - len(self.queue) - reserved
+
     def _can_ask(self, role: str) -> bool:
         a = self.agent
         if role in self.inflight or time.time() < self.paused_until[role]:
             return False
         if a.llm is None or not a.llm.available or a._llm_ahead_of_pace():
             return False
-        # Место под весь ответ (до max_props предложений) с учётом ответов, которые ещё в пути: на WiDS 100 из 239
-        # предложений сбрасывались из полной очереди — роли отвечали быстрее, чем хост успевал обучать, а запросы оплачены.
-        reserved = (len(self.inflight) + 1) * self.max_props
-        return len(self.queue) + reserved <= self.queue_size and a._can_start_experiment()
+        # Ответ должен успеть прийти и хотя бы один опыт — выполниться до финала: иначе запрос оплачен впустую.
+        if a.remaining - a._refit_estimate() - 10 < self._llm_seconds() + a._avg_experiment_seconds():
+            return False
+        # Место хотя бы под одно исполняемое предложение; размер запроса подстраивается под свободные места.
+        return self._free_slots() >= 1 and a._can_start_experiment()
+
+    def _role_order(self) -> list[str]:
+        roles = list(self.roles)
+        k = self.dispatch_turn % len(roles)
+        return roles[k:] + roles[:k]
 
     def _dispatch(self) -> None:
         bases = self.portfolio.bases()
         if not bases:
             return
-        for role in self.roles:
+        sent = False
+        for role in self._role_order():  # первой спрашивает то data, то model — никто не занимает очередь постоянно
             if not self._can_ask(role):
                 continue
             focus = self._focus(role, bases)
             if focus is None:
                 continue
+            reserved = max(1, min(self.max_props, self._free_slots()))
             payload = self.context(role, focus, bases)
+            payload["max_proposals"] = reserved
             self.requests += 1
+            sent = True
             req = Request(request_id=f"req_{self.requests:03d}", role=role, focus_id=focus["id"],
                           leader_id=(self.agent.best or {}).get("id"),
-                          bases={b["id"]: copy.deepcopy(b["spec"]) for b in bases}, sent_at=time.time(), future=Future())
+                          bases={b["id"]: copy.deepcopy(b["spec"]) for b in bases}, sent_at=time.time(), future=Future(),
+                          reserved=reserved)
             # своя копия исследователя на запрос: брошенный по таймауту запрос не перепутает номера вызовов нового
             researcher = req.researcher = copy.copy(self.roles[role])
 
@@ -689,7 +812,10 @@ class MultiAgentSearch:
             threading.Thread(target=call, daemon=True).start()
             self.inflight[role] = req
             self.role_stats[role]["requests"] += 1
-            self.agent.log(f"Запрос {req.request_id} → роль {role}, база {focus['id']} (лидер {req.leader_id})")
+            self.agent.log(f"Запрос {req.request_id} → роль {role}, база {focus['id']} (лидер {req.leader_id}), "
+                           f"мест под ответ {reserved}")
+        if sent:
+            self.dispatch_turn += 1
 
     def _fail(self, role: str, kind: str, req: Request, error: str) -> None:
         self.failures[role] += 1
@@ -712,6 +838,7 @@ class MultiAgentSearch:
                 if started is not None and now - started > self.role_timeout:
                     del self.inflight[role]
                     req.abandoned = True
+                    req.status = "timeout"
                     self.abandoned.append(req)
                     self._fail(role, "timeout", req, f"нет ответа за {self.role_timeout:.0f}s")
                 continue
@@ -720,11 +847,14 @@ class MultiAgentSearch:
                 answer = req.future.result()
             except (LLMError, ValueError, ValidationError) as exc:
                 kind = "llm_error" if isinstance(exc, LLMError) else "invalid_response"
+                req.status = kind
                 self._fail(role, kind, req, f"{type(exc).__name__}: {exc}")
                 continue
             except Exception as exc:  # noqa: BLE001
+                req.status = "llm_error"
                 self._fail(role, "llm_error", req, f"{type(exc).__name__}: {exc}")
                 continue
+            req.status = "ok"
             self.failures[role] = 0
             self.role_stats[role]["ok"] += 1
             self.agent.llm_seconds.append(now - req.sent_at)
@@ -757,7 +887,9 @@ class MultiAgentSearch:
             a.log(f"Роль {role} остановила своё направление на базе {req.focus_id} (поиск продолжается)")
         by_id = {h["id"]: h for h in a.history}
         out = []
-        dup_before, n_items = self.counts.get("duplicate", 0), len(answer.get("proposals") or [])
+        # повторы и отклонённые правилами — оба значат «роль крутится на месте»: запросы оплачены впустую
+        dup_before = sum(self.counts.get(k, 0) for k in ("duplicate", "rejected_rule", "invalid_spec"))
+        n_items = len(answer.get("proposals") or [])
         for i, item in enumerate(answer.get("proposals") or []):
             self.proposals += 1
             self.role_stats[role]["proposals"] += 1
@@ -782,23 +914,33 @@ class MultiAgentSearch:
                 continue
             aspects = change_aspects(role, change, base_spec) if isinstance(change, dict) else []
             parts = [(change, aspects, "")]
-            if len(aspects) > 2 or (len(aspects) == 2 and not str(item.get("interaction") or "").strip()):
-                # Не отклоняем, а раскладываем на опыты по одному аспекту: эффект каждого интерпретируем.
-                parts = [(c, change_aspects(role, c, base_spec), f"разбито из {len(aspects)} аспектов {aspects}")
-                         for c in split_change(role, change, base_spec)]
+            # Независимые части изменения (зависимые — уже вместе: combine + лаг по его столбцу, семейство + таргет)
+            groups = split_change(role, change, base_spec, a.all_X.head(200), a.task.cat_cols) if isinstance(change, dict) else []
+            if len(groups) > 2 or (len(groups) == 2 and not str(item.get("interaction") or "").strip()):
+                # Не отклоняем, а раскладываем на опыты по независимым частям: эффект каждой интерпретируем.
+                parts = [(c, change_aspects(role, c, base_spec), f"разбито из {len(groups)} независимых частей {aspects}")
+                         for c in groups]
                 self._count("split")
+            budget_left = req.reserved - req.used  # места, зарезервированные под этот ответ
+            if len(parts) > budget_left:
+                for c, asp, note in parts[budget_left:]:
+                    self._journal_proposal(req, i, {**item, "change": c}, "dropped",
+                                           f"резерв ответа исчерпан ({req.reserved} мест после разбиения)")
+                parts = parts[:max(0, budget_left)]
             for j, (sub, sub_aspects, note) in enumerate(parts):
                 pid = f"{req.request_id}.{i}" + (f".{j}" if len(parts) > 1 else "")
                 p = self._prepare(req, i, item, base_id, base_spec, sub, sub_aspects, note, pid)
                 if p is not None:
+                    req.used += 1
                     out.append(p)
-        dups = self.counts.get("duplicate", 0) - dup_before
+        dups = sum(self.counts.get(k, 0) for k in ("duplicate", "rejected_rule", "invalid_spec")) - dup_before
         if n_items >= 2 and dups / n_items >= self.dup_share:
             # Роль крутит одно и то же на этой базе: закрываем базу для неё на 3 запроса — не платим за повторы.
-            until = self.role_stats[role]["requests"] + 3
+            until = (self.role_stats[role]["requests"] + 3, time.time() + max(60.0, 3 * self._llm_seconds()))
             self.cooldown[(role, req.focus_id)] = until
             self._count("dup_cooldown")
-            a.log(f"Роль {role}: {dups} из {n_items} предложений — повторы; база {req.focus_id} закрыта для неё на 3 запроса")
+            a.log(f"Роль {role}: {dups} из {n_items} предложений — повторы или отклонены; база {req.focus_id} "
+                  f"закрыта для неё на 3 запроса или {until[1] - time.time():.0f}s")
         return out
 
     RANKING_METRICS = {"roc_auc", "average_precision", "log_loss"}
@@ -852,7 +994,9 @@ class MultiAgentSearch:
         if len(self.queue) >= self.queue_size:
             self._journal_proposal(req, i, sub_item, "dropped", f"очередь заполнена ({self.queue_size})", spec=spec, extra=extra)
             return None
-        hyp = str(item.get("hypothesis"))[:500] + (f" [часть: {aspects[0]}]" if note and aspects else "")
+        # часть разбитого предложения: своя формулировка проверяемого изменения + исходная гипотеза как контекст
+        hyp = (f"Часть предложения {pid}: проверяем только {', '.join(aspects)}. Исходная гипотеза: "
+               if note and aspects else "") + str(item.get("hypothesis"))[:500]
         p = Prepared(proposal_id=pid, role=req.role, request_id=req.request_id, index=i, base_id=base_id,
                      base_spec=copy.deepcopy(base_spec), spec=spec, key=key, hypothesis=hyp,
                      observation=str(item.get("observation"))[:500], expected=str(item.get("expected_effect") or "")[:300],
@@ -864,19 +1008,38 @@ class MultiAgentSearch:
         return p
 
     # ---------- исполнение ----------
+    def _expected_seconds(self, p: Prepared) -> float:
+        """Ожидаемое время опыта: медиана опытов того же семейства (дорогое семейство съедает бюджет)."""
+        fam = p.spec.get("family")
+        times = [h["seconds"] for h in self.agent.history[-200:]
+                 if h.get("status") == "ok" and (h.get("spec") or {}).get("family") == fam and h.get("seconds")]
+        return float(np.median(times)) if times else self.agent._avg_experiment_seconds()
+
     def _pick(self) -> Prepared | None:
         if not self.queue:
             return None
-        leader = (self.agent.best or {}).get("id")
+        a = self.agent
+        leader = (a.best or {}).get("id")
         want_alt = self.alt_runs < self.alt_share * (self.runs + 1)
         want_leader = (self.runs - self.alt_runs) < self.leader_share * (self.runs + 1)
+        now = time.time()
+        room = a.remaining - a._refit_estimate() - 10
+
+        def priority(p: Prepared) -> float:
+            # дешёвые и давно ждущие — раньше: при опытах в 3 с и в 60 с счёт по штукам плохо отражает бюджет
+            return self._expected_seconds(p) / (1.0 + (now - p.queued_at) / 120.0)
+
+        fits = [p for p in self.queue if self._expected_seconds(p) <= max(room, 0)] or list(self.queue)
         for wanted, match in ((want_alt, lambda p: p.base_id != leader), (want_leader, lambda p: p.base_id == leader)):
             if wanted:
-                for p in self.queue:
-                    if match(p):
-                        self.queue.remove(p)
-                        return p
-        return self.queue.popleft()
+                cands = [p for p in fits if match(p)]
+                if cands:
+                    p = min(cands, key=priority)
+                    self.queue.remove(p)
+                    return p
+        p = min(fits, key=priority)
+        self.queue.remove(p)
+        return p
 
     def execute(self, p: Prepared) -> dict:
         a = self.agent
@@ -887,7 +1050,9 @@ class MultiAgentSearch:
         record = a.run_experiment(
             p.hypothesis, p.spec, f"llm-{p.role}", base_spec=p.base_spec,
             proposal={"round": p.request_id, "index": p.index},
-            base={"id": p.base_id, "score": base.get("score"), "fold_scores": base.get("fold_scores")} if base.get("score") is not None else None,
+            # сравнение с базой — на полной точности (score_raw), а не на округлённых до 6 знаков числах журнала
+            base={"id": p.base_id, "score": base.get("score_raw", base.get("score")),
+                  "fold_scores": base.get("fold_scores_raw", base.get("fold_scores"))} if base.get("score") is not None else None,
             meta={"role": p.role, "proposal_id": p.proposal_id, "base_id": p.base_id, "request_id": p.request_id,
                   "observation": p.observation, "expected_effect": p.expected, "interaction": p.interaction,
                   "aspects": p.aspects, "leader_at_request": p.leader_at_request, "leader_at_run": leader,
@@ -944,15 +1109,31 @@ class MultiAgentSearch:
             llm_ok = a.llm is not None and a.llm.available
             bases = self.portfolio.bases()
             open_dirs = any((r, b["id"]) not in self.stopped for r in self.roles for b in bases)
-            if llm_ok and open_dirs and (waiting or a._llm_ahead_of_pace()):
+            cooling = open_dirs and not any((r, b["id"]) not in self.stopped and not self._cooling(r, b["id"])
+                                            for r in self.roles for b in bases)
+            no_time = a.remaining - a._refit_estimate() - 10 < self._llm_seconds() + a._avg_experiment_seconds()
+            if llm_ok and open_dirs and no_time:
+                a.log("Multi-agent: до финала не успеть получить ответ роли и провести опыт — поиск завершён")
+                break
+            if llm_ok and open_dirs and (waiting or cooling or a._llm_ahead_of_pace()):
                 time.sleep(min(2.0, max(0.1, a.remaining)))
                 continue
             if llm_ok and open_dirs:
                 continue  # следующий виток отправит запрос
             a.log("Multi-agent: направления ролей исчерпаны и плейбук пуст — хост завершает поиск")
             break
-        for req in self.inflight.values():
+        # У каждого отправленного запроса — конечный статус в журнале, включая ответы после остановки поиска
+        for req in list(self.inflight.values()):
             req.abandoned = True
+            req.status = "late_answer_ignored" if req.future.done() else "abandoned_at_stop"
+            a.journal({"kind": "role_request", "request_id": req.request_id, "role": req.role, "status": req.status,
+                       "base_experiment_id": req.focus_id, "seconds": round(time.time() - req.sent_at, 1),
+                       "reason": "поиск остановлен (бюджет)"})
+        for req in self.abandoned:
+            if req.future.done():
+                a.journal({"kind": "role_request", "request_id": req.request_id, "role": req.role,
+                           "status": "late_answer_ignored", "base_experiment_id": req.focus_id,
+                           "reason": f"ответ пришёл после таймаута {self.role_timeout:.0f}s"})
         if self.queue:
             for p in self.queue:
                 a.journal({"kind": "proposal", "proposal_id": p.proposal_id, "role": p.role, "request_id": p.request_id,

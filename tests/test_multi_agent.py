@@ -7,6 +7,7 @@
 - проверка предложения: поля роли, число аспектов, неизвестная база, несуществующий столбец, custom-код.
 """
 
+import json
 import sys
 import tempfile
 import threading
@@ -275,7 +276,9 @@ class MultiAgentHostTest(unittest.TestCase):
         self.assertNotIn("data_profile", model)
         self.assertIn("results_by_family", model)
         self.assertNotIn("results_by_family", data)
-        self.assertTrue(any("freq_encode" in str(h["change"]) for h in data["relevant_history"]))
+        # опыт с freq_encode — либо в релевантной истории, либо сам стал фокусной базой (тогда он не «история»)
+        self.assertTrue(any("freq_encode" in str(h["change"]) for h in data["relevant_history"])
+                        or "freq_encode" in json.dumps(bases[0]["spec"]))
         self.assertTrue(all("family" in h["change"] or "params" in h["change"] for h in model["relevant_history"]))
 
 
