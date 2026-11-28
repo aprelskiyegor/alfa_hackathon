@@ -478,34 +478,61 @@ class OfflineResearcher:
         """
         best = (state.get("best") or {}).get("spec") or {}
         rng = np.random.default_rng(len(state.get("seen_specs", ())) + 7)
-        # Лучшие параметры КАЖДОГО семейства: тюнинг второго семейства шёл от дефолтов, а не от его лучшей точки,
-        # и к финалу у ансамбля не было сильного бустинга в пару к линейной модели (и наоборот).
-        family_best: dict[str, dict] = {}
-        done = [h for h in state.get("history", []) if h.get("status") == "ok" and h.get("spec") and h.get("score") is not None]
-        for h in sorted(done, key=lambda h: h["score"], reverse=bool(getattr(self.task, "maximize", False))):
-            family_best.setdefault(h["spec"].get("family"), h["spec"].get("params") or {})
+        weights = []
+        family_leaders = {}
+        chooser = max if self.task.maximize else min
+        for family in self.SPACE:
+            attempts = [h for h in state.get("history", []) if (h.get("spec") or {}).get("family") == family]
+            valid = [h for h in attempts if h.get("status") == "ok" and h.get("score") is not None]
+            leader = chooser(valid, key=lambda h: h["score"]) if valid else None
+            if leader:
+                family_leaders[family] = leader["spec"]
+            cost = sum(h.get("seconds") or 0 for h in attempts)
+            distance = abs(leader["score"] - state["best"]["score"]) if leader and state.get("best") else 0
+            scale = max(abs((state.get("best") or {}).get("score", 0)), 1e-6)
+            weights.append(1 / ((1 + cost / 60) ** 0.5 * (1 + distance / scale)))
+        weights = np.asarray(weights) / sum(weights)
         moves = []
         for i in range(n):
-            family = best.get("family", "lightgbm") if i % 2 == 0 else str(rng.choice(list(self.SPACE)))
+            family = best.get("family", "lightgbm") if i % 2 == 0 else str(rng.choice(list(self.SPACE), p=weights))
             if family not in self.SPACE:
                 family = "lightgbm"
             space = self.SPACE[family]
-            keys = rng.choice(list(space), size=min(3, len(space)), replace=False)
+            base = family_leaders.get(family)
+            keys = rng.choice(list(space), size=min(1 if base and i % 2 == 0 else 3, len(space)), replace=False)
             params = {str(k): self._sample(rng, space[k]) for k in keys}
-            spec = {"extends_best": True, "family": family, "params": params}
-            if family == best.get("family"):
-                spec["params"] = {**best.get("params", {}), **params}
-            elif family in family_best:
-                spec["params"] = {**family_best[family], **params}
+            spec = ({"extends_best": True, "family": family, "params": params} if base is None
+                    else {**base, "params": {**base.get("params", {}), **params}})
             moves.append((f"тюнинг {family}: {params}", spec, False))
         return moves
+
+    def _plateau_moves(self, state):
+        best = state.get("best") or {}
+        spec = best.get("spec") or {}
+        diag = best.get("diagnostics") or {}
+        features = self.profile["features"]
+        if not spec:
+            return []
+        variants = []
+        unused = [c for c in diag.get("zero_importance_features", []) if c in features]
+        if 2 <= len(unused) < len(features):
+            variants.append(("Плато: проверить компактную модель без блока признаков с нулевой важностью",
+                             {"extends_best": True, "features": [{"op": "drop", "cols": unused[:15]}]}, False))
+        eligible = [c for c, info in features.items() if info.get("dtype") != "category"
+                    and info.get("nunique", 0) >= 30]
+        chosen = [c for c in diag.get("feature_importance_top", {}) if c in eligible][:3]
+        if chosen:
+            variants.append(("Плато: проверить квантильные интервалы для важных числовых признаков",
+                             {"extends_best": True, "features": [{"op": "bin", "cols": chosen, "q": 12}]}, False))
+        return variants
 
     def propose(self, state: dict, strong_only: bool = False) -> dict:
         out = []
         best_spec = (state.get("best") or {}).get("spec")
         plan = self._plan(state)
         if not strong_only:
-            plan = plan + self._tuning_moves(state, n=8)
+            plan = plan + (self._tuning_moves(state, n=8) if state.get("allow_offline_tuning", True)
+                           else self._plateau_moves(state))
         for hypothesis, spec, strong in plan:
             if strong_only and not strong:
                 continue

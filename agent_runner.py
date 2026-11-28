@@ -557,6 +557,17 @@ class Agent:
         return record
 
     # ---------- исследование ----------
+    def _offline_tuning_on_plateau(self):
+        successful = 0
+        for record in reversed(self.history):
+            if record.get("status") != "ok":
+                continue
+            if record.get("hypothesis", "").startswith("тюнинг "):
+                successful += 1
+            if record.get("verdict", "").startswith("улучшение"):
+                break
+        return successful >= 40
+
     def _state(self, max_experiments: int) -> dict:
         history = [{k: h.get(k) for k in ("id", "source", "hypothesis", "spec", "status", "score", "fold_scores", "delta_vs_best",
                                           "verdict", "seconds", "best_iteration", "error", "applied")} for h in self.history]
@@ -572,6 +583,7 @@ class Agent:
                 "shift": self._shift_for_llm(), "allowed_params": self._allowed_params(),
                 "knowledge": select_knowledge(self.task.summary(), self.profile, self.split["kind"]), "history": history, "best": best, "errors": self.errors,
                 "seen_specs": self.seen_specs,
+                "allow_offline_tuning": not self._offline_tuning_on_plateau(),
                 "prompt_chars": self.llm.prompt_chars() if self.llm is not None else None,
                 "budget": {"remaining_seconds": round(self.remaining), "typical_experiment_seconds": round(self._avg_experiment_seconds()),
                            "max_experiments": max_experiments}}
