@@ -47,7 +47,9 @@ class LLM:
         # 3 отправки в день -> 6 запусков x 25 ₽ = 150 ₽, ~50 ₽ остаётся на разработку. По замерам Олега вызов
         # стоит ~0.2 ₽ (промпт ~5k токенов, reasoning выключен) — 25 ₽ хватает на ~100 ответов за 2 часа.
         # При исчерпании агент не падает: после 3 отказов LLM раунды делает offline-плейбук.
-        self.max_cost = float(os.getenv("AGENT_MAX_COST", 25))
+        # На приватном прогоне денежного лимита нет, ограничение одно — 2 часа. По умолчанию 0 = без лимита рублей;
+        # для своих проверок лимит задаётся явно (AGENT_MAX_COST=25), тогда же включается контроль темпа расходов.
+        self.max_cost = float(os.getenv("AGENT_MAX_COST", 0))
         self.cost = 0.0
         # Схема ответа: у Ollama работает, а шлюз организаторов с ней терял features/extends_best и портил ключи
         # (0 из 3 целых ответов с рассуждениями, 1 из 3 без них; без схемы — 3 из 3). JSON проверяет pydantic.
@@ -55,14 +57,17 @@ class LLM:
         self.timeout = timeout or float(os.getenv("AGENT_LLM_TIMEOUT", 900 if self.provider == "ollama" else 240))
         # Токены — страховка от бесконечного цикла, а не основной лимит: им служат рубли (AGENT_MAX_COST).
         # 400 тыс. отключали LLM на 44-й минуте при 11.6 ₽ из 25 (≈2.5 ₽ за 100 тыс. токенов у API организаторов).
-        self.max_total_tokens = max_total_tokens or int(os.getenv("AGENT_MAX_TOKENS", 1_500_000))
+        # 0 = без лимита (по умолчанию). Прежние 400–458 тыс. отключали LLM на 44–63-й минуте задачи 2.
+        self.max_total_tokens = int(max_total_tokens if max_total_tokens is not None else os.getenv("AGENT_MAX_TOKENS", 0))
         self.used_tokens = 0
         self.calls = 0
         self.last_prompt_tokens = 0
 
     @property
     def available(self) -> bool:
-        return bool(self.model) and self.used_tokens < self.max_total_tokens and self.cost < self.max_cost
+        tokens_ok = self.max_total_tokens <= 0 or self.used_tokens < self.max_total_tokens
+        cost_ok = self.max_cost <= 0 or self.cost < self.max_cost
+        return bool(self.model) and tokens_ok and cost_ok
 
     def chat(self, messages: list[dict], max_tokens: int = 4000, temperature: float = 0.4, retries: int = 2,
              schema: dict | None = None) -> str:

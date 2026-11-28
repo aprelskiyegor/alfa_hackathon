@@ -135,9 +135,9 @@ class Agent:
             self.entity_keys, self.te_candidates = [], []
             self.log(f"Поиск ключа сущности не удался: {exc}")
         self.profile["entity_keys"] = self.entity_keys
-        # Лимит токенов — от бюджета времени: фиксированные 400 тыс. кончились на 94-й минуте 3-часового запуска.
-        tokens = int(os.getenv("AGENT_MAX_TOKENS") or max(400_000, 250_000 * self.time_budget / 3600))
-        llm = LLM(max_total_tokens=tokens)
+        # Лимит токенов по умолчанию выключен: на прайвате ограничение только по времени. Раньше здесь стояло
+        # max(400 тыс., 250 тыс./час) ≈ 458 тыс. — это и отключало LLM на середине задачи 2. Включить: AGENT_MAX_TOKENS.
+        llm = LLM(max_total_tokens=int(os.getenv("AGENT_MAX_TOKENS") or 0))
         if not self.offline and llm.available:
             self.researcher = LLMResearcher(llm, self.log, self.run_dir)
             self.llm = llm
