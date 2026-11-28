@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import copy
 import difflib
+import hashlib
+import uuid
 import json
 import os
 from pathlib import Path
@@ -155,6 +157,28 @@ SYSTEM_PROMPT = """Ты — ведущий ML-исследователь в ав
 Пиши analysis и hypothesis по-русски.""" % "\n".join(f"- {v}" for v in {**OPS_DOC, **TARGET_OPS_DOC}.values())
 
 
+_TARGET_OPS_NEUTRAL = {
+    "target_encode": '{"op":"target_encode","cols":["a","b"],"smoothing":5} — средний таргет группы и число её строк; хост считает out-of-fold.',
+    "target_lag": '{"op":"target_lag","cols":["a","b"]} — таргет сущности в последнем предыдущем периоде; только при временной валидации.',
+}
+_EXPLICIT_OPS = dict(OPS_DOC)
+_EXPLICIT_OPS["log1p"] = '{"op":"log1p","cols":[...]} — sign(x)*log1p(abs(x))'
+SPEC_SYSTEM_PROMPT = """Ты — исследователь табличных моделей. Предложи проверяемые эксперименты, опираясь на переданный контекст. Хост сам обучает модели и считает метрики; не выдумывай оценки.
+
+Формат спецификации эксперимента:
+{"family":"lightgbm|catboost|xgboost|extratrees|linear","params":{},"target_transform":"none|log1p|sqrt|gamma","offset":"none|lag","class_weight":"none|balanced|sqrt_balanced","early_stopping_rounds":20..1000,"features":[...],"extends_best":true,"remove_features":[...]}
+target_transform и offset применяются только в регрессии; class_weight — только в классификации. gamma разрешён только для LightGBM-регрессии с положительным таргетом. Число деревьев, потоки и seed задаёт хост.
+offset=lag задаёт поправку к прошлому значению сущности и требует target_lag или target_encode в features. extends_best=true копирует лучшую спецификацию, затем объединяет params, заменяет перечисленные поля и добавляет новые features. remove_features указывается только вместе с extends_best и удаляет операции из копии лучшей спецификации.
+Не используй идентификаторы строк и не пытайся восстановить таргет из test.
+Операции признаков:
+%s
+
+Ответ — только JSON без пояснений:
+{"analysis":"...","experiments":[{"hypothesis":"...","expected":"...","spec":{}}],"stop":false}
+Учитывай max_experiments из budget. Пиши analysis и hypothesis по-русски.""" % "\n".join(
+    f"- {v}" for v in {**_EXPLICIT_OPS, **_TARGET_OPS_NEUTRAL}.values())
+
+
 def _compact_profile(profile: dict, limit: int = 80) -> dict:
     """Профиль в одну строку на признак — промпт должен влезать в контекст небольшой модели."""
     lines = []
@@ -219,37 +243,36 @@ def _tried_summary(history: list[dict], limit: int = 60) -> list[str]:
 class LLMResearcher:
     name = "llm"
 
-    def __init__(self, llm: LLM, log, run_dir=None):
+    def __init__(self, llm: LLM, log, run_dir=None, spec_mode=None, seed=42):
+        if spec_mode not in {None, "minimal", "signal", "mixed"}:
+            raise ValueError("spec_mode must be one of: None, 'minimal', 'signal', 'mixed'")
         self.llm = llm
         self.log = log
         self.run_dir = run_dir
+        self.spec_mode = spec_mode
+        self.seed = seed
         self.call_no = 0
-        self.round_calls: list[int] = []  # номера вызовов текущего раунда — связь «ответ → эксперимент»
+        self.round_calls = []
 
-    def _record(self, started, messages, **extra) -> None:
-        if self.run_dir is None:
-            return
-        record = {"call": self.call_no, "seconds": round(time.time() - started, 1),
-                  "prompt_chars": sum(len(m["content"]) for m in messages),
-                  "prompt_tokens": self.llm.last_prompt_tokens, "reasoning": self.llm.last_reasoning,
-                  "finish_reason": self.llm.last_finish, "note": self.llm.last_note,
-                  "request": messages[-1]["content"], **extra}
-        with open(self.run_dir / "llm_calls.jsonl", "a", encoding="utf-8") as f:
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
-
-    def _chat(self, messages):
-        started = time.time()
-        self.call_no += 1
-        self.round_calls.append(self.call_no)
-        try:
-            text = self.llm.chat(messages, schema=proposal_json_schema())
-        except Exception as exc:
-            self._record(started, messages, response="", error=f"{type(exc).__name__}: {exc}"[:500])
-            raise
-        self._record(started, messages, response=text)
-        self.log(f"LLM ответила за {time.time() - started:.0f}s (prompt ~{self.llm.last_prompt_tokens} токенов; "
-                 f"потрачено {self.llm.cost:.2f} ₽ из {self.llm.max_cost:.0f})")
-        return text
+    def _base_payload(self, state):
+        payload = {
+            "host_findings": state.get("host_findings", []),
+            "task": state["task"], "task_description": state["description"][:4000],
+            "data_profile": _compact_profile(state["profile"]), "validation": state["validation"],
+            "train_test_shift": state["shift"], "allowed_params": state.get("allowed_params", {}),
+            "knowledge": state.get("knowledge", {}),
+            "history": _compact_history(state["history"], state["task"]["maximize"]),
+            "history_note": f"показаны лучшие и последние опыты из {len(state['history'])}; applied — что опыт "
+                            "РЕАЛЬНО изменил (если там nothing/0 новых столбцов — гипотеза не была проверена)",
+            "already_tried": _tried_summary(state["history"]),
+            "best": copy.deepcopy(state["best"]), "budget": state["budget"],
+            "previous_errors": state.get("errors", [])[-3:],
+        }
+        if self.spec_mode:
+            payload.pop("knowledge")
+            diagnostics = (payload["best"] or {}).get("diagnostics", {})
+            diagnostics.get("fit_vs_valid", {}).pop("note", None)
+        return payload
 
     @staticmethod
     def _fit_prompt(payload: dict, state: dict) -> str:
@@ -275,35 +298,175 @@ class LLMResearcher:
             text = dump()
         return text
 
+    def _selected_hints(self, state: dict, variant: str) -> list[dict]:
+        if variant != "signal":
+            return []
+        from agent_knowledge import select_hints
+        return list(select_hints(state, "llm") or [])
+
+    @staticmethod
+    def _hint_text(hints: list[dict]) -> str:
+        if not hints:
+            return ""
+        return "\nHINTS (facts and candidate experiments):\n" + json.dumps(
+            hints, ensure_ascii=False, default=str, separators=(",", ":"))
+
+    @staticmethod
+    def _capped_messages(base: dict, hints: list[dict], state: dict, system: str,
+                         repair: str | None = None, previous: str | None = None):
+        """Compact the base without slicing JSON, then append only whole hints that fit."""
+        limit = int(os.getenv("AGENT_PROMPT_CHARS", 36000))
+        compact = copy.deepcopy(base)
+        maximize = state["task"]["maximize"]
+        steps = [
+            lambda: compact.update(history=_compact_history(state["history"], maximize, best_n=4, recent_n=6)),
+            lambda: compact["best"] and compact["best"].get("diagnostics", {}).pop("largest_errors", None),
+            lambda: compact.update(task_description=state["description"][:1500]),
+            lambda: compact["best"] and compact["best"].get("diagnostics", {}).pop("error_by_target_decile", None),
+            lambda: compact.update(history=_compact_history(state["history"], maximize, best_n=3, recent_n=3)),
+            lambda: compact.update(data_profile=_compact_profile(state["profile"], limit=25)),
+        ]
+        base_text = json.dumps(compact, ensure_ascii=False, default=str, separators=(",", ":"))
+        repair_messages = [] if repair is None else [
+            {"role": "assistant", "content": previous or ""}, {"role": "user", "content": repair}]
+
+        def total(base_content, selected):
+            hint_text = LLMResearcher._hint_text(selected)
+            return len(system) + len(base_content) + len(hint_text) + sum(len(m["content"]) for m in repair_messages)
+
+        for step in steps:
+            if total(base_text, []) <= limit:
+                break
+            step()
+            base_text = json.dumps(compact, ensure_ascii=False, default=str, separators=(",", ":"))
+        if total(base_text, []) > limit:
+            overflow_messages = [{"role": "system", "content": system},
+                                 {"role": "user", "content": base_text}] + repair_messages
+            return overflow_messages, [], {"limit": limit, "minimum_chars": total(base_text, [])}
+
+        # Fit complete hint records only after the full factual base is guaranteed to fit.
+        sent_hints = []
+        for hint in hints:
+            if total(base_text, sent_hints + [hint]) <= limit:
+                sent_hints.append(hint)
+        messages = [{"role": "system", "content": system},
+                    {"role": "user", "content": base_text + LLMResearcher._hint_text(sent_hints)}] + repair_messages
+        return messages, sent_hints, None
+
+    def _write_call(self, record: dict) -> None:
+        if self.run_dir is None:
+            return
+        with open(self.run_dir / "llm_calls.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+
+    def _resolve_variant(self) -> str:
+        if self.spec_mode in {"minimal", "signal"}:
+            return self.spec_mode
+        if self.spec_mode == "mixed":
+            if not hasattr(self, "_mixed_next"):
+                self._mixed_next = "signal" if hashlib.sha256(f"{self.seed}:llm".encode()).digest()[0] % 2 == 0 else "minimal"
+            variant = self._mixed_next
+            self._mixed_next = "minimal" if variant == "signal" else "signal"
+            return variant
+        return "legacy"
+
     def propose(self, state: dict) -> dict:
         self.round_calls = []
-        payload = {
-            "host_findings": state.get("host_findings", []),
-            "task": state["task"], "task_description": state["description"][:4000],
-            "data_profile": _compact_profile(state["profile"]), "validation": state["validation"],
-            "train_test_shift": state["shift"], "allowed_params": state.get("allowed_params", {}),
-            "knowledge": state.get("knowledge", {}),
-            "history": _compact_history(state["history"], state["task"]["maximize"]),
-            "history_note": f"показаны лучшие и последние опыты из {len(state['history'])}; applied — что опыт "
-                            "РЕАЛЬНО изменил (если там nothing/0 новых столбцов — гипотеза не была проверена)",
-            "already_tried": _tried_summary(state["history"]),
-            "best": copy.deepcopy(state["best"]), "budget": state["budget"],
-            "previous_errors": state.get("errors", [])[-3:],
-        }
-        content = self._fit_prompt(payload, state)
-        system = SYSTEM_PROMPT + _playbook(state["task"].get("task_type"))
-        messages = [{"role": "system", "content": system}, {"role": "user", "content": content}]
-        text = self._chat(messages)
-        try:
-            answer = Proposal.model_validate(extract_json(text))
-        except (ValueError, ValidationError) as exc:
-            detail = format_validation_error(exc) if isinstance(exc, ValidationError) else str(exc)
-            messages += [{"role": "assistant", "content": text[:4000]},
-                         {"role": "user", "content": f"Ответ не прошёл проверку ({detail}). Верни ТОЛЬКО JSON в описанном формате."}]
-            answer = Proposal.model_validate(extract_json(self._chat(messages)))
-        return {"analysis": answer.analysis[:2000],
-                "experiments": [e.model_dump() for e in answer.experiments],
-                "stop": answer.stop}
+        request_id = uuid.uuid4().hex
+        base = self._base_payload(state)
+        variant = self._resolve_variant()
+        base_id = (state.get("best") or {}).get("id")
+        hints = self._selected_hints(state, variant)
+        selected_ids = [h.get("id") for h in hints]
+        selected_facts = {h.get("id"): h.get("facts", []) for h in hints}
+        attempt = 0
+        last_sent_ids = []
+        if variant == "legacy":
+            content = self._fit_prompt(base, state)
+            messages = [{"role": "system", "content": SYSTEM_PROMPT + _playbook(state["task"].get("task_type"))}, {"role": "user", "content": content}]
+        else:
+            messages, sent_hints, overflow = self._capped_messages(base, hints, state, SPEC_SYSTEM_PROMPT)
+            last_sent_ids = [h.get("id") for h in sent_hints]
+            if overflow:
+                record = self._call_record(request_id, 1, base_id, variant, selected_ids, [], selected_facts,
+                                           messages, time.time(), 0, "context_overflow", str(overflow), "")
+                self._write_call(record)
+                raise ValueError(f"prompt context overflow: {overflow}")
+        while True:
+            attempt += 1
+            self.call_no += 1
+            self.round_calls.append(self.call_no)
+            started = time.time()
+            tokens = 0
+            text = ""
+            validation_exc = None
+            try:
+                if variant == "legacy":
+                    text = self.llm.chat(messages, schema=proposal_json_schema())
+                else:
+                    text = self.llm.chat(messages, schema=proposal_json_schema(), seed=self.seed)
+                tokens = getattr(self.llm, "last_prompt_tokens", 0)
+                answer = Proposal.model_validate(extract_json(text))
+                outcome = "ok"
+                error = None
+            except (ValueError, ValidationError) as exc:
+                validation_exc = exc
+                detail = format_validation_error(exc) if isinstance(exc, ValidationError) else str(exc)
+                outcome, error = "schema_error", detail
+                answer = None
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {str(exc)[:300]}"
+                outcome = "budget_exhausted" if "token budget exhausted" in str(exc).lower() or "prompt exceeds ollama context" in str(exc).lower() else "transport_error"
+                text = ""
+                record = self._call_record(request_id, attempt, base_id, variant, selected_ids, last_sent_ids,
+                                           selected_facts, messages, started, tokens, outcome, error, text)
+                self._write_call(record)
+                raise
+            self._write_call(self._call_record(request_id, attempt, base_id, variant, selected_ids, last_sent_ids,
+                                               selected_facts, messages, started, tokens, outcome, error, text))
+            if answer is not None:
+                return {"analysis": answer.analysis[:2000],
+                        "experiments": [e.model_dump() for e in answer.experiments],
+                        "stop": answer.stop, "request_id": request_id, "attempt": attempt,
+                        "sent_hint_ids": last_sent_ids}
+            if attempt >= 2:
+                # Match the legacy second-validation failure type/message behavior.
+                if variant == "legacy":
+                    raise validation_exc
+                raise ValueError(f"LLM proposal failed schema validation: {error}")
+            repair = f"Ответ не прошёл проверку ({error}). Верни ТОЛЬКО JSON в описанном формате."
+            if variant == "legacy":
+                messages += [{"role": "assistant", "content": text[:4000]}, {"role": "user", "content": repair}]
+                last_sent_ids = []
+            else:
+                messages, sent_hints, overflow = self._capped_messages(
+                    base, hints, state, SPEC_SYSTEM_PROMPT, repair=repair, previous=text[:4000])
+                last_sent_ids = [h.get("id") for h in sent_hints]
+                if overflow:
+                    self._write_call(self._call_record(request_id, attempt + 1, base_id, variant,
+                        selected_ids, [], selected_facts, messages, time.time(), 0, "context_overflow", str(overflow), ""))
+                    raise ValueError(f"prompt context overflow: {overflow}")
+
+    def _call_record(self, request_id, attempt, base_id, variant, selected_ids, sent_ids,
+                     hint_facts, messages, started, tokens, outcome, error, text):
+        locally_declined = outcome in {"context_overflow", "budget_exhausted"}
+        if locally_declined:
+            messages, sent_ids, tokens = [], [], 0
+        return {"call": self.call_no if not locally_declined else None, "reasoning": getattr(self.llm, "last_reasoning", ""),
+                "finish_reason": getattr(self.llm, "last_finish", ""), "note": getattr(self.llm, "last_note", ""),
+                "request_id": request_id, "attempt": attempt,
+                "mode": "legacy" if self.spec_mode is None else self.spec_mode,
+                "role": "llm", "variant": variant, "base_id": base_id,
+                "selected_hint_ids": selected_ids, "sent_hint_ids": sent_ids,
+                "hint_facts": hint_facts, "messages": messages,
+                "prompt_chars": sum(len(m["content"]) for m in messages),
+                "request": messages[-1]["content"] if messages else "",
+                "prompt_tokens": 0 if locally_declined else (tokens or getattr(self.llm, "last_prompt_tokens", 0)),
+                "transport": {"attempts": 0 if locally_declined else getattr(self.llm, "last_transport_attempts", 1),
+                              "error": error if locally_declined else getattr(self.llm, "last_transport_error", None)},
+                "seconds": round(time.time() - started, 2), "outcome": outcome,
+                "schema_error": error if outcome == "schema_error" else None,
+                "error": error, "response": text}
 
 
 class OfflineResearcher:

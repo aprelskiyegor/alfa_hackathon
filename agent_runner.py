@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -33,12 +34,13 @@ from agent_validation import adversarial_check, choose_split
 class Agent:
     def __init__(self, task_path, time_budget: float = 600, seed: int = 42, n_jobs: int | None = None,
                  offline: bool = False, run_dir: str | None = None, experiments_per_round: int = 2, n_folds: int = 2,
-                 submission_paths: list | None = None):
+                 submission_paths: list | None = None, spec_mode: str | None = None):
         self.t0 = time.time()
         self.task_path = Path(task_path).resolve()
         self.time_budget = float(time_budget)
         self.seed = seed
         self.n_jobs = n_jobs or min(8, os.cpu_count() or 4)
+        self.spec_mode = spec_mode
         self.offline = offline
         self.per_round = experiments_per_round
         self.n_folds = n_folds
@@ -107,6 +109,12 @@ class Agent:
         self.log(f"Очистка значений: {clean_summary(cleaning.get('values', {}))}")
         self.profile = profile(t, self.train, self.test)
         self.split = choose_split(t, self.train, self.test, seed=self.seed, n_folds=self.n_folds)
+        digest = hashlib.sha256()
+        for fold in self.split["folds"]:
+            for indices in fold:
+                digest.update(len(indices).to_bytes(8, "little"))
+                digest.update(np.asarray(indices, dtype="<i8").tobytes())
+        self.fold_fingerprint = digest.hexdigest()
         self.log(f"Валидация: {self.split['note']}")
         self.y = self.train[t.target].reset_index(drop=True)
         self.all_X = pd.concat([self.train[t.feature_cols], self.test[t.feature_cols]], ignore_index=True)
@@ -137,7 +145,7 @@ class Agent:
         tokens = int(os.getenv("AGENT_MAX_TOKENS") or max(400_000, 250_000 * self.time_budget / 3600))
         llm = LLM(max_total_tokens=tokens)
         if not self.offline and llm.available:
-            self.researcher = LLMResearcher(llm, self.log, self.run_dir)
+            self.researcher = LLMResearcher(llm, self.log, self.run_dir, spec_mode=self.spec_mode, seed=self.seed)
             self.llm = llm
             self.log(f"Исследователь: LLM {llm.model}")
         else:
@@ -247,7 +255,10 @@ class Agent:
         """base_spec — от чего считать extends_best (по умолчанию текущая лучшая модель)."""
         exp_id = f"exp_{len(self.history) + 1:03d}"
         record = {"id": exp_id, "source": source, "hypothesis": hypothesis, "status": "error"}
+        record.update(mode=self.spec_mode or "legacy", outcome="spec_error", fold_fingerprint=self.fold_fingerprint,
+                      execution_base_id=(base or self.best or {}).get("id"))
         if proposal:
+            record.update({k: proposal[k] for k in ("request_id", "attempt", "base_id", "sent_hint_ids", "proposal_index", "transfer") if k in proposal})
             record["proposal"] = proposal  # {round, index}: какое предложение исследователя проверяем
         if self.best:
             record["best_before"] = {"id": self.best["id"], "score": round(self.best["score"], 6)}
@@ -258,12 +269,15 @@ class Agent:
             record["spec"] = spec
             key = json.dumps(spec, sort_keys=True)
             if key in self.seen_specs:
+                record["outcome"] = "duplicate"
                 raise ValueError("такая спецификация уже проверялась")
             self.seen_specs.add(key)
+            record["outcome"] = "training_error"
             feats, cats, target_ops = self._plain_features(spec)
             record["applied"] = self._applied(spec, from_spec, feats)
             fingerprint = self._fingerprint(spec, feats, cats, target_ops)
             if fingerprint in self.seen_inputs:
+                record["outcome"] = "duplicate"
                 raise ValueError(f"такая спецификация уже проверялась по сути: фактические входы и параметры "
                                  f"совпадают с {self.seen_inputs[fingerprint]}")
             self.seen_inputs[fingerprint] = exp_id
@@ -310,7 +324,7 @@ class Agent:
                 self.best = {"id": exp_id, "score": value, "fold_scores": fold_scores, "spec": spec,
                              "seconds": record["seconds"], "best_iteration": best_iteration, "diagnostics": diag}
                 self.write_submission(model.predict(X_test), note=f"safety ({exp_id}, обучена на fit-части)")
-            record["status"] = "ok"
+            record.update(status="ok", outcome="ok", improved=improved and previous is not None)
             self.fold_preds[exp_id] = preds
             if os.getenv("AGENT_SAVE_PREDS"):
                 (self.run_dir / "fold_preds").mkdir(exist_ok=True)
@@ -321,6 +335,7 @@ class Agent:
             record["seconds"] = round(time.time() - started, 1)
             if not isinstance(exc, (ValueError, KeyError)):
                 record["traceback"] = traceback.format_exc()[-1500:]
+        record["elapsed_seconds"] = round(self.elapsed, 3)
         self.history.append(record)
         self.journal(record)
         mark = "★" if record.get("verdict", "").startswith("улучшение") else " "
@@ -332,18 +347,19 @@ class Agent:
     # ---------- исследование ----------
     def _state(self, max_experiments: int) -> dict:
         history = [{k: h.get(k) for k in ("id", "source", "hypothesis", "spec", "status", "score", "fold_scores", "delta_vs_best",
-                                          "verdict", "seconds", "best_iteration", "error", "applied")} for h in self.history]
+                                          "verdict", "seconds", "best_iteration", "error", "applied", "fold_fingerprint")} for h in self.history]
         best = None
         if self.best:
             best = {k: self.best[k] for k in ("id", "score", "fold_scores", "spec", "best_iteration", "diagnostics")}
         return {"task": self.task.summary(), "description": self.task.description, "profile": self.profile,
                 "host_findings": self._findings(),
-                "validation": {"kind": self.split["kind"], "note": self.split["note"], "folds": len(self.split["folds"]),
+                "validation": {"kind": self.split["kind"], "note": self.split["note"],
+                               **({"fold_fingerprint": self.fold_fingerprint} if self.spec_mode else {}), "folds": len(self.split["folds"]),
                                "fit_rows": len(self.split["fit_idx"]), "valid_rows": len(self.split["valid_idx"]),
                                "how_to_read": "score — среднее по фолдам; fold_scores показывают шум: разница между "
                                               "экспериментами меньше разброса фолдов может быть случайной"},
                 "shift": self._shift_for_llm(), "allowed_params": self._allowed_params(),
-                "knowledge": select_knowledge(self.task.summary(), self.profile, self.split["kind"]), "history": history, "best": best, "errors": self.errors,
+                "knowledge": {} if self.spec_mode else select_knowledge(self.task.summary(), self.profile, self.split["kind"]), "history": history, "best": best, "errors": self.errors,
                 "seen_specs": self.seen_specs,
                 "budget": {"remaining_seconds": round(self.remaining), "typical_experiment_seconds": round(self._avg_experiment_seconds()),
                            "max_experiments": max_experiments}}
@@ -452,9 +468,10 @@ class Agent:
         for k in self.entity_keys:
             out.append(f"Ключ сущности {k['cols']}: {k['test_rows_with_known_key']:.0%} строк test имеют такой же ключ в train, "
                        f"таргет внутри ключа однороден (purity {k['target_purity_within_key']}). "
-                       "Операции target_encode / target_lag по этому ключу обычно дают самый большой выигрыш.")
+                       + (f"Доля повторов в train: {k['train_rows_repeated']:.0%}." if self.spec_mode else
+                          "Операции target_encode / target_lag по этому ключу обычно дают самый большой выигрыш."))
         if self.te_candidates:
-            out.append("Кандидаты для target_encode (столбец: однородность таргета внутри значения, покрытие test): "
+            out.append(("Измерения" if self.spec_mode else "Кандидаты для target_encode") + " (столбец: однородность таргета внутри значения, покрытие test): "
                        + ", ".join(f"{d['col']} ({d['purity']}, {d['test_coverage']:.0%})" for d in self.te_candidates))
         if self.shift.get("auc") and self.shift["auc"] < 0.55:
             out.append(f"Adversarial AUC train vs test = {self.shift['auc']}: сдвига между train и test нет.")
@@ -571,7 +588,10 @@ class Agent:
                 researcher = self.fallback
             if llm_error is None and asked is not self.fallback:
                 llm_failures = 0
-            self.journal({"round": rounds, "researcher": researcher.name, "analysis": proposal["analysis"],
+            origin = {k: proposal[k] for k in ("request_id", "attempt", "sent_hint_ids") if k in proposal}
+            if origin:
+                origin["base_id"] = (state["best"] or {}).get("id")
+            self.journal({**origin, "mode": self.spec_mode or "legacy", "round": rounds, "researcher": researcher.name, "analysis": proposal["analysis"],
                           "experiments": proposal["experiments"], "stop": bool(proposal.get("stop")),
                           "llm_calls": list(getattr(asked, "round_calls", [])), "llm_error": llm_error})
             if proposal["analysis"]:
@@ -583,6 +603,7 @@ class Agent:
                     self.researcher = self.fallback
                 proposal = self.fallback.propose(state)
                 researcher = self.fallback
+                origin = {}
                 slots_round = None  # это ход плейбука, а не предложение из записанного раунда
             if not proposal["experiments"] and self.researcher is not self.fallback:
                 # Плейбук пуст, но LLM ещё в строю (сбой был разовым) — спрашиваем её снова в следующем раунде.
@@ -604,16 +625,17 @@ class Agent:
                 moved = bool(seen and self.best and self.best["id"] != seen["id"])
                 record = self.run_experiment(hypothesis, raw_spec, researcher.name,
                                              base_spec=seen["spec"] if moved else None,
-                                             proposal={"round": slots_round, "index": i} if slots_round else None,
+                                             proposal={**origin, "round": slots_round, "index": i, "proposal_index": i} if slots_round else None,
                                              base=seen if moved else None)
                 if moved and raw_spec.get("extends_best") and record.get("vs_base", {}).get("confirmed") \
                         and self.best["id"] not in (record["id"], seen["id"]) and self._can_start_experiment():
                     self.run_experiment(f"перенос подтверждённой гипотезы на новую лучшую: {hypothesis}"[:500],
-                                        raw_spec, researcher.name)
+                                        raw_spec, researcher.name, proposal={**origin, "round": slots_round,
+                                        "index": i, "proposal_index": i, "transfer": True})
                 if "уже проверялась" in record.get("error", "") and researcher is not self.fallback:
                     self._playbook_move("повтор от LLM заменён ходом плейбука")
             if skipped and slots_round:
-                self.journal({"round": slots_round, "skipped": skipped})
+                self.journal({**origin, "round": slots_round, "skipped": skipped, "outcome": "budget_skipped"})
 
     # ---------- финал ----------
     # ---------- финал ----------
@@ -796,6 +818,7 @@ class Agent:
         ratio = self.n_train / max(len(self.split["fit_idx"]), 1)
         per_member: dict[str, list] = {m: [] for m in order}
         # Сначала по одному seed каждому члену, потом добавляем seed по кругу — пока есть время.
+        refits = []
         for round_ in range(n_seeds):
             for exp_id in order:
                 record = by_id[exp_id]
@@ -805,6 +828,7 @@ class Agent:
                 try:
                     pred, n_est = self._refit(record, seconds=max(20.0, self.remaining - 10), seed=self.seed + round_)
                     per_member[exp_id].append(pred)
+                    refits.append({"id": exp_id, "seed": self.seed + round_, "n_estimators": n_est})
                     self.log(f"  дообучена {exp_id} seed={self.seed + round_} ({n_est} итераций)")
                 except Exception as exc:
                     self.log(f"  дообучение {exp_id} seed={self.seed + round_} не удалось: {exc}")
@@ -814,6 +838,11 @@ class Agent:
             weights = np.asarray([counts[m] for m in done], float)
             blend = np.average(np.stack(preds), axis=0, weights=weights)
             seeds_used = {m: len(per_member[m]) for m in done}
+            for fit in refits:
+                exp_id = fit["id"]
+                fit["weight"] = float(counts[exp_id] / weights.sum() / seeds_used[exp_id])
+            self.final_refits = refits
+            self.finalist_fold_scores = self._blend_scores([m for m in members if m in done])
             self.write_submission(blend, note=f"final ({seeds_used} seed, весь train)")
             if self.threshold is not None:
                 self.final_notes.append(f"Порог положительного класса: {self.threshold:.5f}")
@@ -907,6 +936,13 @@ class Agent:
             self.log(f"Цикл исследования прерван: {exc}")
         self.finalize()
         report = {"task": self.task.summary(), "validation": self.split["note"], "shift": self.shift,
+                  "mode": self.spec_mode or "legacy", "fold_fingerprint": self.fold_fingerprint,
+                  "settings": {"seed": self.seed, "n_jobs": self.n_jobs, "n_folds": self.n_folds,
+                               "time_budget": self.time_budget, "max_total_tokens": self.llm.max_total_tokens if self.llm else None,
+                               "model": self.llm.model if self.llm else None, "provider": self.llm.provider if self.llm else None,
+                               "prompt_chars": int(os.getenv("AGENT_PROMPT_CHARS", 36000)), "num_ctx": self.llm.num_ctx if self.llm else None},
+                  "final_refits": getattr(self, "final_refits", []),
+                  "finalist_fold_scores": getattr(self, "finalist_fold_scores", self.best["fold_scores"]),
                   "final_members": getattr(self, "final_members", None),
                   "ensemble_scores": getattr(self, "ensemble_scores", None),
                   "final_notes": self.final_notes, "final_counts": self.final_counts,
