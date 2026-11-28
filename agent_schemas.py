@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from agent_features import OPS_DOC, TARGET_OPS_DOC
 
@@ -107,3 +107,74 @@ def format_validation_error(exc: ValidationError) -> str:
         loc = ".".join(str(x) for x in err["loc"])
         parts.append(f"{loc}: {err['msg']}")
     return "; ".join(parts)
+
+
+# ---------------- режим --multi-agent: ответы ролевых исследователей ----------------
+
+# Поля спецификации, которые может менять каждая роль: данные — только операции признаков, модели — всё остальное.
+ROLE_FIELDS = {
+    "data": ("features", "remove_features"),
+    "model": ("family", "params", "target_transform", "offset", "class_weight", "early_stopping_rounds"),
+}
+
+
+class RoleProposalItem(BaseModel):
+    """Одно предложение роли: изменение относительно КОНКРЕТНОЙ базы (сохранённого опыта)."""
+    model_config = ConfigDict(extra="ignore")
+    base_experiment_id: str = ""
+    hypothesis: str = ""
+    observation: str = Field("", description="факт из контекста, на который опирается гипотеза")
+    expected_effect: str = ""
+    change: dict = Field(default_factory=dict, description="изменение спецификации базы (только поля своей роли)")
+    interaction: str = Field("", description="обязательно, если меняются два аспекта: почему вместе")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _aliases(cls, value):
+        # Модели путают имена полей: spec вместо change, expected вместо expected_effect, base_id вместо base_experiment_id.
+        if isinstance(value, dict):
+            value = dict(value)
+            for alias, name in (("spec", "change"), ("expected", "expected_effect"), ("base_id", "base_experiment_id"),
+                                ("base", "base_experiment_id")):
+                if alias in value and name not in value:
+                    value[name] = value.pop(alias)
+            if isinstance(value.get("change"), dict):
+                value["change"] = {k: v for k, v in value["change"].items() if k != "extends_best"}
+        return value
+
+
+class NewOperationIdea(BaseModel):
+    """Идея операции, которой нет в языке признаков: хост её журналирует, но не исполняет (MVP)."""
+    model_config = ConfigDict(extra="ignore")
+    name: str = ""
+    description: str = ""
+    observation: str = ""
+
+
+class RoleProposal(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    analysis: str = ""
+    proposals: list[RoleProposalItem] = Field(default_factory=list)
+    new_operations: list[NewOperationIdea] = Field(default_factory=list)
+    stop: bool = Field(False, description="направление роли на этой базе исчерпано (поиск целиком решает хост)")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _aliases(cls, value):
+        if isinstance(value, dict) and "proposals" not in value and isinstance(value.get("experiments"), list):
+            value = {**value, "proposals": value["experiments"]}
+        return value
+
+
+def role_proposal_json_schema(role: str) -> dict:
+    """Схема structured output для роли: change содержит только поля этой роли."""
+    schema = RoleProposal.model_json_schema()
+    spec = ExperimentSpec.model_json_schema()
+    spec_defs = spec.pop("$defs", {})
+    props = dict(spec.get("properties", {}))
+    props["remove_features"] = {"type": "array", "items": {"type": "object"}}
+    change = {"type": "object", "properties": {k: props[k] for k in ROLE_FIELDS[role] if k in props}}
+    defs = {**schema.pop("$defs", {}), **spec_defs}
+    defs["RoleProposalItem"]["properties"]["change"] = change
+    schema["$defs"] = defs
+    return schema

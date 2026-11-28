@@ -10,6 +10,7 @@ import http.client
 import json
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -20,7 +21,16 @@ class LLMError(RuntimeError):
 
 
 class LLM:
+    # Последний ответ — свой у каждого потока: в режиме --multi-agent роли спрашивают LLM параллельно.
+    last_reasoning = property(lambda s: getattr(s._local, "reasoning", ""), lambda s, v: setattr(s._local, "reasoning", v))
+    last_finish = property(lambda s: getattr(s._local, "finish", ""), lambda s, v: setattr(s._local, "finish", v))
+    last_note = property(lambda s: getattr(s._local, "note", ""), lambda s, v: setattr(s._local, "note", v))
+    last_prompt_tokens = property(lambda s: getattr(s._local, "prompt_tokens", 0),
+                                  lambda s, v: setattr(s._local, "prompt_tokens", v))
+
     def __init__(self, timeout: float | None = None, max_total_tokens: int | None = None):
+        self._local = threading.local()
+        self._lock = threading.Lock()  # общий учёт токенов/рублей между потоками ролей
         self.api_key = os.getenv("OPENAI_API_KEY", "")
         # Платформа может не передать OPENAI_MODEL (по инструкции он необязателен) — тогда без модели агент
         # молча ушёл бы в offline. Есть ключ -> модель организаторов по умолчанию.
@@ -30,8 +40,14 @@ class LLM:
         self.provider = os.getenv("AUTOML_PROVIDER") or ("ollama" if ":11434" in self.base_url else "openai")
         # AGENT_THINK=1 — включить рассуждения и сохранить их для llm_report.md (дольше и дороже, только для разбора).
         self.think = os.getenv("AGENT_THINK", "0") == "1"
-        self.think_tokens = int(os.getenv("AGENT_THINK_TOKENS", 16000))  # рассуждения тратят тот же лимит ответа
         self.num_ctx = int(os.getenv("OLLAMA_NUM_CTX", 28672 if self.think else 16384))
+        ollama = self.provider == "ollama"
+        # Окно Qwen организаторов: 64k токенов входа и 8192 токена выхода за запрос (рассуждения входят в выход).
+        # Для локальной Ollama окно = num_ctx (вход и выход вместе), ответ — прежние 4000.
+        self.context_tokens = int(os.getenv("AGENT_CONTEXT_TOKENS") or (self.num_ctx if ollama else 64000))
+        self.max_output_tokens = int(os.getenv("AGENT_MAX_OUTPUT_TOKENS") or (4000 if ollama else 8192))
+        # рассуждения тратят тот же лимит ответа: у API больше 8192 не бывает
+        self.think_tokens = int(os.getenv("AGENT_THINK_TOKENS") or (16000 if ollama else self.max_output_tokens))
         self.last_reasoning = ""
         self.last_finish = ""
         self.last_note = ""
@@ -43,34 +59,60 @@ class LLM:
             self.extra_body = json.loads(os.getenv("AGENT_EXTRA_BODY", default_body))
         except json.JSONDecodeError:
             self.extra_body = {}
-        # ₽ на один запуск (одну задачу). Дневной лимит команды 200 ₽ на все запуски: отправка = 2 задачи,
-        # 3 отправки в день -> 6 запусков x 25 ₽ = 150 ₽, ~50 ₽ остаётся на разработку. По замерам Олега вызов
-        # стоит ~0.2 ₽ (промпт ~5k токенов, reasoning выключен) — 25 ₽ хватает на ~100 ответов за 2 часа.
-        # При исчерпании агент не падает: после 3 отказов LLM раунды делает offline-плейбук.
-        self.max_cost = float(os.getenv("AGENT_MAX_COST", 25))
+        # ₽ на один запуск. 0 — без лимита (по умолчанию): у запусков на платформе нет лимита, кроме времени.
+        # Для своих проверок лимит задаётся явно (AGENT_MAX_COST); при исчерпании раунды делает offline-плейбук.
+        self.max_cost = float(os.getenv("AGENT_MAX_COST", 0))
         self.cost = 0.0
         # Схема ответа: у Ollama работает, а шлюз организаторов с ней терял features/extends_best и портил ключи
         # (0 из 3 целых ответов с рассуждениями, 1 из 3 без них; без схемы — 3 из 3). JSON проверяет pydantic.
         self.structured = os.getenv("AGENT_STRUCTURED", "1" if self.provider == "ollama" else "0") != "0"
         self.timeout = timeout or float(os.getenv("AGENT_LLM_TIMEOUT", 900 if self.provider == "ollama" else 240))
-        self.max_total_tokens = max_total_tokens or int(os.getenv("AGENT_MAX_TOKENS", 400_000))
+        # Лимит токенов по умолчанию выключен (0): единственный лимит — рубли (AGENT_MAX_COST). 400 тыс. токенов
+        # отключали LLM при 11–17 ₽ из 25. AGENT_MAX_TOKENS > 0 — включить явно.
+        self.max_total_tokens = int(max_total_tokens if max_total_tokens is not None else os.getenv("AGENT_MAX_TOKENS", 0))
+        # Тариф шлюза, ₽ за 1 млн токенов: если провайдер не вернёт usage.cost, стоимость считаем сами —
+        # иначе без лимита токенов расход ничем не был бы ограничен.
+        self.price_in = float(os.getenv("AGENT_PRICE_IN", 7.0))
+        self.price_out = float(os.getenv("AGENT_PRICE_OUT", 210.0))
+        self.estimated_cost_calls = 0
         self.used_tokens = 0
         self.calls = 0
         self.last_prompt_tokens = 0
 
+    # Символов на токен в промптах агента (русский текст + JSON): по 209 вызовам API медиана 2.78, минимум 2.44.
+    CHARS_PER_TOKEN = 2.4
+
+    def prompt_chars(self) -> int:
+        """Лимит всего запроса в символах: AGENT_PROMPT_CHARS, иначе 36 000 для Ollama (окно 16k вместе с ответом),
+        иначе 90% окна входа API по осторожной оценке символов на токен (64k токенов -> ~138 тыс. символов)."""
+        if os.getenv("AGENT_PROMPT_CHARS"):
+            return int(os.getenv("AGENT_PROMPT_CHARS"))
+        if self.provider == "ollama":
+            return 36000
+        return int(self.context_tokens * self.CHARS_PER_TOKEN * 0.9)
+
     @property
     def available(self) -> bool:
-        return bool(self.model) and self.used_tokens < self.max_total_tokens and self.cost < self.max_cost
+        tokens_ok = self.max_total_tokens <= 0 or self.used_tokens < self.max_total_tokens
+        cost_ok = self.max_cost <= 0 or self.cost < self.max_cost
+        return bool(self.model) and tokens_ok and cost_ok
 
-    def chat(self, messages: list[dict], max_tokens: int = 4000, temperature: float = 0.4, retries: int = 2,
+    def chat(self, messages: list[dict], max_tokens: int | None = None, temperature: float = 0.4, retries: int = 2,
              schema: dict | None = None) -> str:
         """schema — JSON Schema ответа: Ollama получает её в `format` (жёстко ограничивает вывод),
         OpenAI-совместимый API — в `response_format`, только при AGENT_STRUCTURED=1. Если провайдер отвергнет response_format/extra_body (HTTP 400) — повтор без них."""
         self.last_reasoning = self.last_finish = self.last_note = ""
         self.last_prompt_tokens = 0
+        max_tokens = min(max_tokens or self.max_output_tokens, self.max_output_tokens)
         think, answer_tokens = self.think, max_tokens
         if think:
             max_tokens = max(max_tokens, self.think_tokens)
+            if self.provider != "ollama":
+                max_tokens = min(max_tokens, self.max_output_tokens)  # жёсткий потолок выхода API
+        chars = sum(len(str(m.get("content", ""))) for m in messages)
+        if self.provider != "ollama" and chars / self.CHARS_PER_TOKEN > self.context_tokens:
+            # не платим за заведомый отказ провайдера: запрос не влезет в окно входа
+            raise LLMError(f"запрос ~{chars / self.CHARS_PER_TOKEN:.0f} токенов больше окна {self.context_tokens}")
         if not self.available:
             raise LLMError("LLM недоступна: нет OPENAI_MODEL или исчерпан бюджет токенов/рублей")
         if self.provider == "ollama":
@@ -96,11 +138,13 @@ class LLM:
                                                  data=json.dumps(body).encode("utf-8"), headers=headers)
                 with urllib.request.urlopen(request, timeout=self.timeout) as response:
                     data = json.loads(response.read().decode("utf-8"))
-                self.calls += 1
+                with self._lock:
+                    self.calls += 1
                 if self.provider == "ollama":
                     if "error" in data:
                         raise LLMError(f"Ollama: {data['error']}")
-                    self.used_tokens += int(data.get("prompt_eval_count", 0)) + int(data.get("eval_count", 0))
+                    with self._lock:
+                        self.used_tokens += int(data.get("prompt_eval_count", 0)) + int(data.get("eval_count", 0))
                     self.last_prompt_tokens = int(data.get("prompt_eval_count", 0))
                     message = data["message"]
                     content = self._remember(message, message.get("thinking"), data.get("done_reason"))
@@ -109,10 +153,18 @@ class LLM:
                         continue
                     return content
                 usage = data.get("usage") or {}
-                self.cost += float(usage.get("cost") or 0.0)  # прокси организаторов отдаёт стоимость в рублях
+                if usage.get("cost") is not None:
+                    call_cost = float(usage["cost"])  # прокси организаторов отдаёт стоимость в рублях
+                else:
+                    prompt_t = int(usage.get("prompt_tokens") or sum(len(m["content"]) for m in messages) / self.CHARS_PER_TOKEN)
+                    out_t = int(usage.get("completion_tokens") or max_tokens)
+                    call_cost = (prompt_t * self.price_in + out_t * self.price_out) / 1e6
+                    self.estimated_cost_calls += 1
+                with self._lock:
+                    self.cost += call_cost
+                    self.used_tokens += int(usage.get("total_tokens") or
+                                            (sum(len(m["content"]) for m in messages) + max_tokens) // 3)
                 self.last_prompt_tokens = int(usage.get("prompt_tokens") or 0)
-                self.used_tokens += int(usage.get("total_tokens") or
-                                        (sum(len(m["content"]) for m in messages) + max_tokens) // 3)
                 message = data["choices"][0]["message"]
                 content = self._remember(message, message.get("reasoning") or message.get("reasoning_content"),
                                          data["choices"][0].get("finish_reason"))

@@ -67,7 +67,7 @@ class ThinkTest(unittest.TestCase):
 
     def test_off_by_default_body_unchanged(self):
         _, text, reqs = self.ask([openai("{}")], think="0")
-        self.assertEqual((text, reqs[0]["reasoning"], reqs[0]["max_tokens"]), ("{}", {"enabled": False}, 4000))
+        self.assertEqual((text, reqs[0]["reasoning"], reqs[0]["max_tokens"]), ("{}", {"enabled": False}, 8192))
         _, _, reqs = self.ask([ollama("{}")], "ollama", think="0")
         self.assertEqual((reqs[0]["think"], reqs[0]["options"]["num_predict"], reqs[0]["options"]["num_ctx"]),
                          (False, 4000, 16384))
@@ -83,7 +83,7 @@ class ThinkTest(unittest.TestCase):
     def test_empty_answer_is_retried_without_thinking(self):
         llm, text, reqs = self.ask([openai("", reasoning="долго"), openai("{}")])
         self.assertEqual((text, llm.last_reasoning), ("{}", "долго"))
-        self.assertEqual((reqs[1]["reasoning"], reqs[1]["max_tokens"]), ({"enabled": False}, 4000))
+        self.assertEqual((reqs[1]["reasoning"], reqs[1]["max_tokens"]), ({"enabled": False}, 8192))
         llm, text, reqs = self.ask([ollama("", thinking="долго"), ollama("{}")], "ollama")
         self.assertEqual((text, reqs[1]["think"], llm.last_reasoning), ("{}", False, "долго"))
 

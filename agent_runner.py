@@ -33,8 +33,11 @@ from agent_validation import adversarial_check, choose_split
 class Agent:
     def __init__(self, task_path, time_budget: float = 600, seed: int = 42, n_jobs: int | None = None,
                  offline: bool = False, run_dir: str | None = None, experiments_per_round: int = 2, n_folds: int = 2,
-                 submission_paths: list | None = None):
+                 submission_paths: list | None = None, multi_agent: bool = False):
         self.t0 = time.time()
+        self.multi_agent = multi_agent  # --multi-agent: две роли LLM + портфель баз (agent_multi.py)
+        self.diagnostics: dict[str, dict] = {}  # exp_id -> диагностика фолда 0 (в режиме multi-agent — для каждой базы)
+        self.multi_report: dict | None = None
         self.task_path = Path(task_path).resolve()
         self.time_budget = float(time_budget)
         self.seed = seed
@@ -134,8 +137,9 @@ class Agent:
             self.log(f"Поиск ключа сущности не удался: {exc}")
         self.profile["entity_keys"] = self.entity_keys
         # Лимит токенов — от бюджета времени: фиксированные 400 тыс. кончились на 94-й минуте 3-часового запуска.
-        tokens = int(os.getenv("AGENT_MAX_TOKENS") or max(400_000, 250_000 * self.time_budget / 3600))
-        llm = LLM(max_total_tokens=tokens)
+        # 400 тыс. отключали LLM при 11–17 ₽ из 25 (сравнение 28.11): основной лимит — рубли, токены — страховка.
+        # Лимит токенов выключен по умолчанию (AGENT_MAX_TOKENS=0): основной и единственный лимит — рубли.
+        llm = LLM()
         if not self.offline and llm.available:
             self.researcher = LLMResearcher(llm, self.log, self.run_dir)
             self.llm = llm
@@ -227,6 +231,13 @@ class Agent:
             feats = feats.drop(columns=drops)
         return feats.iloc[:self.n_train].reset_index(drop=True), feats.iloc[self.n_train:].reset_index(drop=True)
 
+    def _niche_best(self, spec: dict, value: float) -> bool:
+        """Лучше ли value всех успешных опытов той же ниши (семейство + набор признаков)."""
+        niche = json.dumps([spec.get("family"), spec.get("features", [])], sort_keys=True)
+        rivals = [h["score"] for h in self.history if h.get("status") == "ok" and h.get("spec")
+                  and json.dumps([h["spec"].get("family"), h["spec"].get("features", [])], sort_keys=True) == niche]
+        return all(better(value, r, self.task.maximize) for r in rivals)
+
     def _avg_experiment_seconds(self) -> float:
         times = [h["seconds"] for h in self.history if h["status"] == "ok"]
         return float(np.median(times)) if times else 60.0
@@ -243,35 +254,47 @@ class Agent:
         return min(single * seeds * members, max(single, self.time_budget / 3)) + 15
 
     def run_experiment(self, hypothesis: str, raw_spec: dict, source: str, base_spec: dict | None = None,
-                       proposal: dict | None = None, base: dict | None = None) -> dict:
-        """base_spec — от чего считать extends_best (по умолчанию текущая лучшая модель)."""
+                       proposal: dict | None = None, base: dict | None = None, meta: dict | None = None) -> dict:
+        """base_spec — от чего считать extends_best (по умолчанию текущая лучшая модель).
+        base — опыт, относительно которого писалась гипотеза: с ним сравниваются метрики по фолдам.
+        meta — поля режима multi-agent (роль, id предложения, база), попадают в запись журнала.
+
+        outcome различает исходы: invalid_spec (спецификация не прошла проверку), duplicate (повтор до обучения),
+        train_error (сбой обучения/метрики), improved / noise / no_improvement (опыт выполнен корректно)."""
         exp_id = f"exp_{len(self.history) + 1:03d}"
         record = {"id": exp_id, "source": source, "hypothesis": hypothesis, "status": "error"}
+        if meta:
+            record.update(meta)
         if proposal:
             record["proposal"] = proposal  # {round, index}: какое предложение исследователя проверяем
         if self.best:
             record["best_before"] = {"id": self.best["id"], "score": round(self.best["score"], 6)}
         started = time.time()
+        stage = "invalid_spec"
         try:
             from_spec = base_spec if base_spec is not None else (self.best["spec"] if self.best else None)
             spec = normalize_spec(raw_spec, self.task, from_spec)
             record["spec"] = spec
             key = json.dumps(spec, sort_keys=True)
             if key in self.seen_specs:
+                stage = "duplicate"
                 raise ValueError("такая спецификация уже проверялась")
             self.seen_specs.add(key)
             feats, cats, target_ops = self._plain_features(spec)
             record["applied"] = self._applied(spec, from_spec, feats)
             fingerprint = self._fingerprint(spec, feats, cats, target_ops)
             if fingerprint in self.seen_inputs:
+                stage = "duplicate"
                 raise ValueError(f"такая спецификация уже проверялась по сути: фактические входы и параметры "
                                  f"совпадают с {self.seen_inputs[fingerprint]}")
             self.seen_inputs[fingerprint] = exp_id
             self._columns_by_spec[key] = [c for c in feats.columns if c not in self._pending_drops]
+            stage = "train_error"
             folds = self.split["folds"]
             limit = max(30.0, min(self.remaining - self._refit_estimate() - 10, max(90.0, 0.35 * self.time_budget)))
-            fold_scores, iterations, first, preds = [], [], None, []
+            fold_scores, iterations, first, preds, fold_seconds = [], [], None, [], []
             for i, (fit_idx, valid_idx) in enumerate(folds):
+                fold_started = time.time()
                 X, X_test = self._with_target_ops(feats, target_ops, fit_idx)
                 model = Model(spec, self.task, seed=self.seed, n_jobs=self.n_jobs)
                 model.fit(X.iloc[fit_idx], self.y.iloc[fit_idx], cats, seconds=limit / len(folds))
@@ -280,6 +303,7 @@ class Agent:
                 if not np.isfinite(value):
                     raise ValueError("метрика не конечна")
                 fold_scores.append(value)
+                fold_seconds.append(round(time.time() - fold_started, 2))
                 preds.append(np.asarray(pred, dtype=np.float32))
                 if model.best_iteration:
                     iterations.append(model.best_iteration)
@@ -296,6 +320,8 @@ class Agent:
                                      "delta": round(value - base["score"], 6),
                                      "confirmed": bool(better(value, base["score"], self.task.maximize)
                                                        and self._beats_noise(fold_scores, base["fold_scores"]))}
+                if len(base.get("fold_scores") or []) == len(fold_scores):  # те же фолды -> разница по каждому
+                    record["vs_base"]["fold_deltas"] = [round(a - b, 6) for a, b in zip(fold_scores, base["fold_scores"])]
             best_iteration = int(np.mean(iterations)) if iterations else None
             record.update(score=round(value, 6), fold_scores=[round(v, 6) for v in fold_scores],
                           best_iteration=best_iteration,
@@ -303,10 +329,23 @@ class Agent:
                           verdict="улучшение — новая лучшая модель" if improved else
                           ("лучше в среднем, но в пределах шума фолдов — не принято" if noise else "не лучше текущей лучшей"))
             record["seconds"] = round(time.time() - started, 1)
+            record["fold_seconds"] = fold_seconds
+            record["outcome"] = "improved" if improved else ("noise" if noise else "no_improvement")
+            diag = None
+            if improved or (self.multi_agent and self._niche_best(spec, value)):
+                # в multi-agent базой портфеля может стать лучший опыт своей ниши (семейство + признаки) — только ему
+                # нужна диагностика; раньше она считалась после каждого опыта и съедала время (311 опытов против 441)
+                model, X, X_test, fit_idx, valid_idx, pred = first
+                try:
+                    diag = diagnose(self.task, model, X.iloc[fit_idx], self.y.iloc[fit_idx], X.iloc[valid_idx],
+                                    self.y.iloc[valid_idx], pred, self.train.iloc[valid_idx][self.task.feature_cols])
+                except Exception as exc:  # noqa: BLE001 — диагностика не должна отменять успешный опыт
+                    if improved:
+                        raise
+                    diag = {"error": str(exc)[:200]}
+                self.diagnostics[exp_id] = diag
             if improved:
                 model, X, X_test, fit_idx, valid_idx, pred = first
-                diag = diagnose(self.task, model, X.iloc[fit_idx], self.y.iloc[fit_idx], X.iloc[valid_idx],
-                                self.y.iloc[valid_idx], pred, self.train.iloc[valid_idx][self.task.feature_cols])
                 self.best = {"id": exp_id, "score": value, "fold_scores": fold_scores, "spec": spec,
                              "seconds": record["seconds"], "best_iteration": best_iteration, "diagnostics": diag}
                 self.write_submission(model.predict(X_test), note=f"safety ({exp_id}, обучена на fit-части)")
@@ -317,6 +356,7 @@ class Agent:
                 np.savez_compressed(self.run_dir / "fold_preds" / f"{exp_id}.npz", *preds)
         except Exception as exc:
             record.pop("verdict", None)
+            record["outcome"] = stage
             record["error"] = f"{type(exc).__name__}: {exc}"[:1500]
             record["seconds"] = round(time.time() - started, 1)
             if not isinstance(exc, (ValueError, KeyError)):
@@ -345,6 +385,7 @@ class Agent:
                 "shift": self._shift_for_llm(), "allowed_params": self._allowed_params(),
                 "knowledge": select_knowledge(self.task.summary(), self.profile, self.split["kind"]), "history": history, "best": best, "errors": self.errors,
                 "seen_specs": self.seen_specs,
+                "prompt_chars": self.llm.prompt_chars() if self.llm is not None else None,
                 "budget": {"remaining_seconds": round(self.remaining), "typical_experiment_seconds": round(self._avg_experiment_seconds()),
                            "max_experiments": max_experiments}}
 
@@ -396,14 +437,19 @@ class Agent:
         return os.getenv("AGENT_BASELINE", "lightgbm")
 
     def _beats_noise(self, new: list[float], old: list[float]) -> bool:
-        """При ≥5 фолдах улучшение принимается, только если оно больше шума: парный t по фолдам > 1.
+        """При ≥5 фолдах улучшение принимается, только если оно больше шума: парный t по фолдам > 1; при 2–4 — только
+        если оно на каждом фолде.
 
         Иначе на маленьких данных из сотен опытов «побеждает» тот, кому повезло с фолдами (проклятие победителя).
-        С 2 фолдами оценить шум нельзя — достаточно лучшего среднего.
+        С 2 фолдами t-критерий не работает — требуется улучшение на каждом фолде.
         """
-        if len(new) < 5 or len(new) != len(old):
+        if len(new) != len(old):
             return True
         d = (np.asarray(new) - np.asarray(old)) * (1 if self.task.maximize else -1)
+        if len(new) < 5:
+            # 2–4 фолда: t-критерий бессилен, но «лучше в среднем» пропускало +0.001 MAE с разными знаками по фолдам —
+            # широкий поиск (сотни опытов) подбирал такие под валидацию. Требуем улучшения на каждом фолде.
+            return bool((d > 0).all())
         sd = d.std(ddof=1)
         return d.mean() > 0 and (sd == 0 or d.mean() / (sd / np.sqrt(len(d))) > 1.0)
 
@@ -531,6 +577,17 @@ class Agent:
             if other != family:  # бейзлайн упал на этих данных — другое семейство может справиться
                 first = self.run_experiment(f"бейзлайн {family} упал: пробуем {other}", {"family": other, **base}, "host")
         self._strong_phase(first)
+        if self.multi_agent:
+            if self.llm is not None:
+                from agent_multi import MultiAgentSearch
+
+                search = MultiAgentSearch(self)
+                try:
+                    search.run()
+                finally:
+                    self.multi_report = search.summary()
+                return
+            self.log("--multi-agent без LLM: роли недоступны, работает обычный цикл с offline-плейбуком")
         llm_failures = 0  # подряд: разовые сбои за два часа не должны выключать LLM до конца
         llm_retry_at, llm_researcher = None, None
         rounds = 0
@@ -912,6 +969,8 @@ class Agent:
                   "final_notes": self.final_notes, "final_counts": self.final_counts,
                   "best": {k: v for k, v in (self.best or {}).items() if k != "diagnostics"},
                   "experiments": len(self.history), "elapsed_seconds": round(self.elapsed, 1),
+                  "mode": "multi-agent" if self.multi_agent and self.multi_report else "single",
+                  "multi_agent": self.multi_report,
                   "llm": {"model": self.llm.model, "calls": self.llm.calls, "tokens": self.llm.used_tokens,
                           "cost_rub": round(self.llm.cost, 2)} if self.llm else None,
                   "submission": str(self.submission_path), "run_dir": str(self.run_dir)}

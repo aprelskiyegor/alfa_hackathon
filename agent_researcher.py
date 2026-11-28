@@ -263,7 +263,7 @@ class LLMResearcher:
     def _fit_prompt(payload: dict, state: dict) -> str:
         """Промпт должен влезать в контекст (у Ollama 16k токенов, ~0.33 токена на символ).
         Урезаем по очереди: историю, детали диагностики, описание задачи, профиль."""
-        limit = int(os.getenv("AGENT_PROMPT_CHARS", 36000)) - len(SYSTEM_PROMPT) - len(_playbook(state["task"].get("task_type")))
+        limit = int(state.get("prompt_chars") or os.getenv("AGENT_PROMPT_CHARS") or 36000) - len(SYSTEM_PROMPT) - len(_playbook(state["task"].get("task_type")))
         dump = lambda: json.dumps(payload, ensure_ascii=False, default=str, separators=(",", ":"))  # noqa: E731
         maximize = state["task"]["maximize"]
         steps = [
