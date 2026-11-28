@@ -138,6 +138,25 @@ def build(run_dir) -> str:
         wins = sum(str(r.get("verdict", "")).startswith("улучшение") for r in rs)
         out.append(f"| {source} | {len(rs)} | {ok} | {len(rs) - ok} | {wins} |")
 
+    hyps = [r for r in journal if r.get("kind") == "hypothesis"]
+    if hyps:  # память гипотез (новый формат); старые журналы без этих записей читаются как раньше
+        counts: dict[str, int] = {}
+        for h in hyps:
+            counts[h.get("status", "?")] = counts.get(h.get("status", "?"), 0) + 1
+        out += ["", "## Исходы гипотез", "",
+                "improved/worse/equal/mixed — измерено относительно базы на тех же фолдах; not_run — не обучалось "
+                "(очередь, бюджет, конец поиска) и не считается свидетельством против идеи.", "",
+                "| Исход | Гипотез |", "|---|---|"]
+        out += [f"| {k} | {v} |" for k, v in sorted(counts.items(), key=lambda kv: -kv[1])]
+    reviews = [r for r in journal if r.get("kind") == "review"]
+    if reviews:
+        changed = sum(bool(r.get("revised_to")) for r in reviews)
+        out += ["", f"Ревьюер: {len(reviews)} вызовов, изменил постановку опыта {changed} раз, "
+                    f"{round(sum(r.get('seconds') or 0 for r in reviews))} с."]
+    gen = [r for r in journal if r.get("kind") == "generated_op"]
+    if gen:
+        out += ["", "Автор кода: " + ", ".join(f"{_line((r.get('idea') or {}).get('name'), 60)} — {r.get('status')}"
+                                             for r in gen)]
     out += ["", "## Финальное решение", ""]
     if report:
         best = report.get("best") or {}

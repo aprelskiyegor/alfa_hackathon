@@ -33,9 +33,17 @@ from agent_validation import adversarial_check, choose_split
 class Agent:
     def __init__(self, task_path, time_budget: float = 600, seed: int = 42, n_jobs: int | None = None,
                  offline: bool = False, run_dir: str | None = None, experiments_per_round: int = 2, n_folds: int = 2,
-                 submission_paths: list | None = None, multi_agent: bool = False):
+                 submission_paths: list | None = None, multi_agent: bool = False, memory: bool | None = None,
+                 review: bool | None = None, author: bool | None = None):
         self.t0 = time.time()
         self.multi_agent = multi_agent  # --multi-agent: две роли LLM + портфель баз (agent_multi.py)
+        # Переключатели этапов (каждый отдельно — чтобы измерить вклад): memory — подборка из памяти гипотез в
+        # контексте ролей вместо краткой истории; review — выборочный ревьюер; author — автор кода новой операции.
+        env = lambda name, default: os.getenv(name, default) == "1"  # noqa: E731
+        self.use_memory = env("AGENT_MEMORY", "1") if memory is None else memory
+        self.use_review = env("AGENT_REVIEW", "0") if review is None else review
+        self.use_author = env("AGENT_AUTHOR", "0") if author is None else author
+        self.memory = None
         self.diagnostics: dict[str, dict] = {}  # exp_id -> диагностика фолда 0 (в режиме multi-agent — для каждой базы)
         self.multi_report: dict | None = None
         self.task_path = Path(task_path).resolve()
@@ -164,6 +172,14 @@ class Agent:
             self.researcher = OfflineResearcher(t, self.profile)
             self.log("Исследователь: offline-плейбук (LLM не задана или --offline)")
         self.fallback = self.researcher if self.llm is None else OfflineResearcher(t, self.profile)
+        from agent_memory import HypothesisMemory, protocol_of
+
+        # Память гипотез ведётся всегда (журнал — источник фактов, хост — единственный писатель);
+        # флаг memory управляет только тем, видят ли роли подборку из неё.
+        self.memory = HypothesisMemory(t.maximize, protocol_of(self), writer=self.journal)
+        self.log(f"Протокол измерения: {self.memory.protocol}; этапы: память в контексте "
+                 f"{'да' if self.use_memory else 'нет'}, ревью {'да' if self.use_review else 'нет'}, "
+                 f"автор кода {'да' if self.use_author else 'нет'}")
         (self.run_dir / "context.json").write_text(json.dumps(
             {"task": t.summary(), "validation": {k: v for k, v in self.split.items() if not k.endswith("_idx")},
              "shift": self.shift, "profile": self.profile}, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
@@ -334,8 +350,13 @@ class Agent:
             record["proposal"] = proposal  # {round, index}: какое предложение исследователя проверяем
         if self.best:
             record["best_before"] = {"id": self.best["id"], "score": round(self.best["score"], 6)}
+            # полная точность — для памяти гипотез: сравнение с лидером отдельно от сравнения с базой
+            record["leader_before"] = {"id": self.best["id"], "score": float(self.best["score"]),
+                                       "fold_scores": [float(v) for v in self.best["fold_scores"]]}
+        record["elapsed"] = round(self.elapsed, 1)
         started = time.time()
         stage = "invalid_spec"
+        from_spec = None
         try:
             from_spec = base_spec if base_spec is not None else (self.best["spec"] if self.best else None)
             spec = normalize_spec(raw_spec, self.task, from_spec)
@@ -390,16 +411,19 @@ class Agent:
             if base is not None:  # результат относительно модели, для которой писалась гипотеза
                 gain = value - base["score"]
                 record["vs_base"] = {"id": base["id"], "score": round(base["score"], 6),
+                                     "score_raw": float(base["score"]), "delta_raw": float(gain),
                                      "delta": round(gain, 10),
                                      "confirmed": bool(better(value, base["score"], self.task.maximize)
                                                        and abs(gain) > self._min_gain(base["score"])
                                                        and self._beats_noise(fold_scores, base["fold_scores"]))}
                 if len(base.get("fold_scores") or []) == len(fold_scores):  # те же фолды -> разница по каждому
-                    record["vs_base"]["fold_deltas"] = [round(a - b, 10) for a, b in zip(fold_scores, base["fold_scores"])]
+                    record["vs_base"]["fold_deltas_raw"] = [float(a - b) for a, b in zip(fold_scores, base["fold_scores"])]
+                    record["vs_base"]["fold_deltas"] = [round(d, 10) for d in record["vs_base"]["fold_deltas_raw"]]
             best_iteration = int(np.mean(iterations)) if iterations else None
             record.update(score=round(value, 6), fold_scores=[round(v, 6) for v in fold_scores],
                           best_iteration=best_iteration,
                           delta_vs_best=None if previous is None else round(value - previous, 6),
+                          delta_vs_best_raw=None if previous is None else float(value - previous),
                           verdict="улучшение — новая лучшая модель" if improved else
                           ("практически равный результат (разница меньше допуска) — не принято" if tie else
                            "лучше в среднем, но в пределах шума фолдов — не принято" if noise else "не лучше текущей лучшей"))
@@ -438,6 +462,11 @@ class Agent:
                 record["traceback"] = traceback.format_exc()[-1500:]
         self.history.append(record)
         self.journal(record)
+        if self.memory is not None and not (meta or {}).get("proposal_id"):
+            try:  # опыты ролей закрывает поиск (с гипотезой и базой предложения); здесь — хост и плейбук
+                self.memory.observe(record, base_spec=from_spec)
+            except Exception as exc:  # noqa: BLE001 — память не должна ронять опыт
+                self.log(f"Память гипотез: запись {exp_id} не удалась: {exc}")
         mark = "★" if record.get("verdict", "").startswith("улучшение") else " "
         self.log(f"{mark} {exp_id} [{source}] {record['status']} "
                  f"{self.task.metric}={record.get('score')} {record.get('fold_scores', '')} ({record['seconds']}s) — {hypothesis[:140]}"
@@ -1071,6 +1100,8 @@ class Agent:
                   "final_refits": getattr(self, "final_refits", []),
                   "experiments": len(self.history), "elapsed_seconds": round(self.elapsed, 1),
                   "mode": "multi-agent" if self.multi_agent and self.multi_report else "single",
+                  "stages": {"memory": self.use_memory, "review": self.use_review, "author": self.use_author},
+                  "hypothesis_memory": self.memory.summary() if self.memory is not None else None,
                   "multi_agent": self.multi_report,
                   "llm": {"model": self.llm.model, "calls": self.llm.calls, "tokens": self.llm.used_tokens,
                           "cost_rub": round(self.llm.cost, 2)} if self.llm else None,

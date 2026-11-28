@@ -106,6 +106,14 @@ def main(argv=None) -> int:
     parser.add_argument("--offline", action="store_true", help="без LLM, только эвристический плейбук")
     parser.add_argument("--multi-agent", action="store_true", default=os.getenv("AGENT_MULTI_AGENT", "1") == "1",
                         help="две роли LLM (данные / модели) и портфель баз (по умолчанию включён; AGENT_MULTI_AGENT=0 — прежний цикл)")
+    # Этапы новой архитектуры multi-agent — отдельные переключатели, чтобы измерить вклад каждого
+    # (по умолчанию: память в контексте ролей включена, ревьюер и автор кода — выключены, пока польза не измерена).
+    parser.add_argument("--memory", action=argparse.BooleanOptionalAction, default=None,
+                        help="подборка из памяти гипотез в контексте ролей (AGENT_MEMORY, по умолчанию 1)")
+    parser.add_argument("--review", action=argparse.BooleanOptionalAction, default=None,
+                        help="выборочный ревьюер гипотез перед очередью (AGENT_REVIEW, по умолчанию 0)")
+    parser.add_argument("--author", action=argparse.BooleanOptionalAction, default=None,
+                        help="автор кода новой операции в изоляции (AGENT_AUTHOR, по умолчанию 0)")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--n-jobs", type=int, default=None)
     parser.add_argument("--run-dir", default=None)
@@ -155,7 +163,7 @@ def main(argv=None) -> int:
     budget = max(60.0, total - (time.time() - PROCESS_START))
     agent = Agent(agent_task, time_budget=budget, seed=args.seed, n_jobs=args.n_jobs,
                   offline=args.offline, run_dir=args.run_dir, n_folds=args.folds, submission_paths=outputs,
-                  multi_agent=args.multi_agent)
+                  multi_agent=args.multi_agent, memory=args.memory, review=args.review, author=args.author)
     report = agent.run()
     report["process_seconds"] = round(time.time() - PROCESS_START, 1)
     print(json.dumps(report, ensure_ascii=False, indent=2, default=str))

@@ -18,7 +18,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from agent_features import OPS_DOC, TARGET_OPS_DOC
 
 Family = Literal["lightgbm", "catboost", "xgboost", "histgb", "extratrees", "linear"]
-OpName = Literal[tuple({**OPS_DOC, **TARGET_OPS_DOC})]  # type: ignore[valid-type]
+# "generated" — операция от автора кода (этап 3): её создаёт только хост после проверки в изоляции, роли её не видят
+OpName = Literal[tuple({**OPS_DOC, **TARGET_OPS_DOC, "generated": ""})]  # type: ignore[valid-type]
 
 # Это задаёт хост: потоки, seed, логирование, число деревьев (его выбирает early stopping).
 BANNED_PARAMS = {"n_jobs", "thread_count", "nthread", "num_threads", "device", "device_type", "task_type",
@@ -144,11 +145,15 @@ class RoleProposalItem(BaseModel):
 
 
 class NewOperationIdea(BaseModel):
-    """Идея операции, которой нет в языке признаков: хост её журналирует, но не исполняет (MVP)."""
+    """Идея операции, которой нет в языке признаков. Без автора кода хост её только журналирует;
+    с автором (--author) — одна операция с конкретным контрактом и примером уходит автору."""
     model_config = ConfigDict(extra="ignore")
     name: str = ""
     description: str = ""
     observation: str = ""
+    input_cols: list[str] = Field(default_factory=list, description="какие существующие столбцы читает операция")
+    output: str = Field("", description="что получается: имя и смысл новых столбцов")
+    example: str = Field("", description="маленький пример вход -> выход")
 
 
 class RoleProposal(BaseModel):
@@ -178,3 +183,41 @@ def role_proposal_json_schema(role: str) -> dict:
     defs["RoleProposalItem"]["properties"]["change"] = change
     schema["$defs"] = defs
     return schema
+
+
+# ---------------- выборочный ревьюер гипотез (этап 2) ----------------
+
+class ReviewAnswer(BaseModel):
+    """Ответ ревьюера на одну гипотезу. decision: keep — проверить как есть; refine — уточнённое изменение
+    (тот же смысл, точнее сравнение); cheaper — более дешёвая проверка той же гипотезы. Новое изменение хост
+    проверяет заново; эффект подтверждают только метрики по фолдам."""
+    model_config = ConfigDict(extra="ignore")
+    decision: Literal["keep", "refine", "cheaper"] = "keep"
+    reason: str = ""
+    change: dict = Field(default_factory=dict, description="новое изменение базы (только при refine/cheaper)")
+    comparison: str = Field("", description="с чем сравнивать результат, чтобы вывод был честным")
+
+
+def review_json_schema() -> dict:
+    return ReviewAnswer.model_json_schema()
+
+
+# ---------------- автор кода новой операции (этап 3) ----------------
+
+class AuthorAnswer(BaseModel):
+    """Реализация одной операции признаков: fit(df) -> state и transform(df, state) -> DataFrame только с новыми
+    столбцами output_cols; test() — проверка автора с ожидаемым результатом (assert)."""
+    model_config = ConfigDict(extra="ignore")
+    name: str = ""
+    input_cols: list[str] = Field(default_factory=list)
+    output_cols: list[str] = Field(default_factory=list)
+    output_dtypes: dict[str, str] = Field(default_factory=dict)
+    missing: str = Field("", description="как обрабатываются пропуски")
+    periods: str = Field("", description="какие периоды доступны строке: только прошлые и текущий")
+    fit_transform: str = Field("", description="что учится в fit и что применяет transform")
+    code: str = ""
+    test: str = ""
+
+
+def author_json_schema() -> dict:
+    return AuthorAnswer.model_json_schema()

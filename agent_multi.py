@@ -28,7 +28,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from agent_features import OPS_DOC, TARGET_OPS_DOC, apply_ops, split_target_ops
+from agent_budget import TruncatedResponse, fit_payload
+from agent_features import GENERATED, OPS_DOC, TARGET_OPS_DOC, apply_ops, split_target_ops
 from agent_llm import LLMError, extract_json
 from agent_metrics import better
 from agent_researcher import LLMResearcher, _compact_profile, _playbook, normalize_spec
@@ -95,6 +96,8 @@ class Prepared:
     leader_at_request: str | None
     change: dict = field(default_factory=dict)
     queued_at: float = field(default_factory=time.time)
+    reviewed: bool = False  # уже прошло ревью (одна доработка на гипотезу — без цикла переписки)
+    review: dict | None = None  # причина подключения ревьюера и его решение — уходят в запись опыта
 
 
 def _op_key(op: dict) -> str:
@@ -215,6 +218,10 @@ def build_spec(agent, role: str, change: dict, base_spec: dict) -> dict:
         raise ProposalError("invalid_spec", "операция признаков должна быть объектом")
     if any(op.get("op") == "custom" for op in change.get("features") or []):
         raise ProposalError("new_operation", "custom-код (сгенерированный Python) в режиме multi-agent не исполняется")
+    unknown_gen = [op.get("version") for op in change.get("features") or []
+                   if op.get("op") == "generated" and str(op.get("version")) not in GENERATED]
+    if unknown_gen:
+        raise ProposalError("invalid_spec", f"generated: версии {unknown_gen} не проверены хостом в изоляции")
     if task.task_type == "regression" and change.get("class_weight") not in (None, "none"):
         raise ProposalError("invalid_spec", "class_weight несовместим с регрессией")
     if task.task_type != "regression" and any(change.get(k) not in (None, "none") for k in ("target_transform", "offset")):
@@ -228,7 +235,8 @@ def build_spec(agent, role: str, change: dict, base_spec: dict) -> dict:
     if json.dumps(spec, sort_keys=True) == json.dumps(base_spec, sort_keys=True):
         raise ProposalError("invalid_spec", "спецификация совпадает с базой: изменение ничего не меняет")
     plain, target_ops = split_target_ops(spec.get("features"))
-    plain_no_drop = [op for op in plain if op.get("op") != "drop"]
+    # generated посчитаны заранее на всех строках (в изоляции) — на срезе из 200 строк их не применить
+    plain_no_drop = [op for op in plain if op.get("op") not in ("drop", "generated")]
     try:  # вся цепочка в порядке исполнения, на маленьком срезе, до обучения
         probe, _ = apply_ops(agent.all_X.head(200), task.cat_cols, plain_no_drop)
     except Exception as exc:  # noqa: BLE001
@@ -356,8 +364,13 @@ class RoleResearcher(LLMResearcher):
         self.system = (DATA_PROMPT if role == "data" else MODEL_PROMPT) + (_playbook(task_type) if role == "data" else "")
         self.request_id = None
 
+    may_retry = staticmethod(lambda: True)  # поиск подменяет: повтор только при оставшемся времени и бюджете
+    last_input: dict = {}
+
     def _record(self, started, messages, **extra) -> None:
-        super()._record(started, messages, role=self.role, request_id=self.request_id, **extra)
+        # + бюджет входа (токены, способ подсчёта, что урезано) и разбивка usage от API
+        super()._record(started, messages, role=self.role, request_id=self.request_id, input=self.last_input,
+                        usage=getattr(self.llm, "last_usage", {}), **extra)
 
     def _chat(self, messages):
         started = time.time()
@@ -376,42 +389,55 @@ class RoleResearcher(LLMResearcher):
         return text
 
     def propose(self, payload: dict) -> dict:
+        """Полный запрос роли собирается и проверяется по бюджету API (вход ≤ 64k токенов, выход ≤ 8192 вместе с
+        reasoning). При превышении урезается далёкая история и детали профиля; база (portfolio), контракт ответа
+        (system) и fold_scores баз не урезаются. Оборванный (finish_reason=length) или невалидный ответ не создаёт
+        задач; повтор — только если поиск разрешает (осталось время и бюджет)."""
         self.round_calls = []
-        dump = lambda: json.dumps(payload, ensure_ascii=False, default=str, separators=(",", ":"))  # noqa: E731
-        limit = (self.llm.prompt_chars() if hasattr(self.llm, "prompt_chars")
-                 else int(os.getenv("AGENT_PROMPT_CHARS", 36000))) - len(self.system)
 
-        def shrink_profile():
-            prof = payload.get("data_profile") or {}
+        def shrink_profile(p):
+            prof = p.get("data_profile") or {}
             for k, v in prof.items():
                 if k.startswith("features") and isinstance(v, list):
                     prof[k] = v[:25]
 
-        # Урезание по шагам, JSON остаётся целым: история -> уже проверенное -> профиль -> диагностика.
-        def shrink_tried():
-            t = payload.get("tried_on_focus_base") or {}
+        def shrink_tried(p):
+            t = p.get("tried_on_focus_base") or {}
             t["already_tried_from_this_base"] = t.get("already_tried_from_this_base", [])[-15:]
 
-        steps = [shrink_tried,
-                 lambda: payload.update(relevant_history=payload.get("relevant_history", [])[:4]),
-                 shrink_profile,
-                 lambda: (payload.get("focus_diagnostics") or {}).pop("error_by_target_decile", None),
-                 lambda: (payload.get("focus_diagnostics") or {}).pop("worst_segments", None)]
-        content = dump()
-        for step in steps:
-            if len(content) <= limit:
-                break
-            step()
-            content = dump()
-        messages = [{"role": "system", "content": self.system}, {"role": "user", "content": content}]
+        def shrink_memory(p):  # далёкая история: другие базы и полезные результаты; своя база остаётся
+            mem = p.get("memory") or {}
+            mem["similar_on_other_bases"] = (mem.get("similar_on_other_bases") or [])[:2]
+            mem["useful_results"] = (mem.get("useful_results") or [])[:1]
+            mem["same_base"] = (mem.get("same_base") or [])[:4]
+
+        steps = [("tried_on_base", shrink_tried), ("far_memory", shrink_memory),
+                 ("relevant_history", lambda p: p.update(relevant_history=p.get("relevant_history", [])[:4])),
+                 ("profile", shrink_profile), ("aspect_stats", lambda p: p.update(aspect_stats=p.get("aspect_stats", [])[:6])),
+                 ("diag_deciles", lambda p: (p.get("focus_diagnostics") or {}).pop("error_by_target_decile", None)),
+                 ("diag_segments", lambda p: (p.get("focus_diagnostics") or {}).pop("worst_segments", None)),
+                 ("findings", lambda p: p.pop("host_findings", None))]
+        limit = int(getattr(self.llm, "num_ctx", 16384) * 0.7) if getattr(self.llm, "provider", "") == "ollama" else None
+        messages, info = fit_payload(self.system, payload, steps, limit)
+        self.last_input = info
+        if not info["fits"]:
+            raise ValueError(f"запрос роли не влезает в окно входа: ~{info['input_tokens']} токенов ({info['method']})")
         text = self._chat(messages)
         try:
+            if getattr(self.llm, "last_finish", "") == "length":
+                raise TruncatedResponse("ответ оборван по лимиту выхода (finish_reason=length)")
             answer = RoleProposal.model_validate(extract_json(text))
         except (ValueError, ValidationError) as exc:
+            if not self.may_retry():
+                raise
             detail = format_validation_error(exc) if isinstance(exc, ValidationError) else str(exc)
             messages += [{"role": "assistant", "content": text[:4000]},
-                         {"role": "user", "content": f"Ответ не прошёл проверку ({detail}). Верни ТОЛЬКО JSON в описанном формате."}]
-            answer = RoleProposal.model_validate(extract_json(self._chat(messages)))
+                         {"role": "user", "content": f"Ответ не прошёл проверку ({detail}). Верни ТОЛЬКО JSON в описанном "
+                                                     "формате, коротко: не больше max_proposals предложений."}]
+            text = self._chat(messages)
+            if getattr(self.llm, "last_finish", "") == "length":
+                raise TruncatedResponse("повторный ответ тоже оборван по лимиту выхода") from None
+            answer = RoleProposal.model_validate(extract_json(text))
         return {"analysis": answer.analysis[:2000], "proposals": [p.model_dump() for p in answer.proposals],
                 "new_operations": [o.model_dump() for o in answer.new_operations], "stop": answer.stop}
 
@@ -483,6 +509,29 @@ class MultiAgentSearch:
         self.dup_share = float(os.getenv("AGENT_DUP_SHARE", 0.75))
         self.dispatch_turn = 0  # чья очередь первой отправлять запрос: роли чередуются
         self.family_gap = float(os.getenv("AGENT_FAMILY_GAP", 0.05))  # последние отклонения роли с причиной — уходят ей в контекст
+        for st in self.role_stats.values():
+            st["truncated"] = 0
+        # ---- этап 1: память гипотез (хост — единственный писатель; use_memory — подборка в контексте ролей)
+        self.memory = getattr(a, "memory", None)
+        self.use_memory = bool(getattr(a, "use_memory", False)) and self.memory is not None
+        # ---- этап 2: выборочный ревьюер — свой поток и свой слот, не забирает пропускную способность ролей
+        self.reviewer = None
+        if getattr(a, "use_review", False) and a.llm is not None:
+            from agent_review import Reviewer
+
+            self.reviewer = Reviewer(a.llm, a.log, a.run_dir)
+        self.reviews: dict[str, dict] = {}  # proposal_id -> {prepared, future, started, reasons, req, i, item, extra}
+        # ---- этап 3: автор кода (только при подтверждённой изоляции; иначе идея — на ручное рассмотрение)
+        self.author = None
+        if getattr(a, "use_author", False) and a.llm is not None:
+            from agent_author import CodeAuthor
+
+            self.author = CodeAuthor(a)
+            iso = self.author.isolation()
+            a.log(f"Автор кода: изоляция {'есть' if iso['available'] else 'НЕТ — идеи пойдут на ручное рассмотрение'} "
+                  f"({iso.get('backend')}: {str(iso.get('detail'))[:160]})")
+        self.author_ideas: deque = deque()
+        self.author_job: dict | None = None
 
     # ---------- журнал ----------
     def _count(self, status: str) -> None:
@@ -502,6 +551,15 @@ class MultiAgentSearch:
                "elapsed": round(self.agent.elapsed, 1), **(extra or {})}
         if prepared:
             rec["aspects"] = prepared.aspects
+        if self.memory is not None:
+            fields = dict(role=req.role, request_id=req.request_id, base_id=rec["base_experiment_id"],
+                          hypothesis=item.get("hypothesis"), observation=item.get("observation"), change=item.get("change"),
+                          spec=spec, base_spec=prepared.base_spec if prepared else req.bases.get(rec["base_experiment_id"]),
+                          elapsed=rec["elapsed"], aspects=prepared.aspects if prepared else None)
+            if status in ("queued", "review"):
+                self.memory.open(rec["proposal_id"], status="queued", **fields)
+            else:
+                self.memory.close(rec["proposal_id"], status, reason, **fields)
         if status in ("invalid_spec", "duplicate", "new_operation", "rejected_rule") and req.role in self.rejections:
             self.rejections[req.role] = (self.rejections[req.role] + [
                 {"base": rec["base_experiment_id"], "change": json.dumps(item.get("change"), ensure_ascii=False)[:200],
@@ -664,6 +722,19 @@ class MultiAgentSearch:
                 "stats": self.portfolio.stat(b["id"])}
 
     def context(self, role: str, focus: dict, bases: list[dict]) -> dict:
+        out = self._context(role, focus, bases)
+        if self.use_memory:
+            # Этап 1: вместо краткой истории — подборка из памяти гипотез (та же база -> близкие изменения на других
+            # базах -> полезные результаты -> недавние отказы). Похожий опыт с другой базы — подсказка, не вывод.
+            out.pop("relevant_history", None)
+            out["memory"] = self.memory.select(role, focus["id"], focus.get("spec"))
+            out["memory_state"] = self.memory.state()["by_status"]
+            out["memory_note"] = ("same_base — результаты от этой базы; similar_on_other_bases — та же операция на другой "
+                                  "базе (эффект может отличаться); delta/fold_deltas — относительно базы опыта; not_tested_yet "
+                                  "не обучались и не говорят против идеи")
+        return out
+
+    def _context(self, role: str, focus: dict, bases: list[dict]) -> dict:
         a = self.agent
         diag = copy.deepcopy(a.diagnostics.get(focus["id"]) or (a.best["diagnostics"] if a.best["id"] == focus["id"] else {}))
         diag.pop("largest_errors", None)
@@ -772,6 +843,13 @@ class MultiAgentSearch:
         # Место хотя бы под одно исполняемое предложение; размер запроса подстраивается под свободные места.
         return self._free_slots() >= 1 and a._can_start_experiment()
 
+    def _retry_ok(self) -> bool:
+        """Повтор запроса роли после невалидного ответа — только если осталось время и бюджет API."""
+        a = self.agent
+        left = a.remaining - a._refit_estimate() - 10
+        return (a.llm is not None and a.llm.available and not a._llm_ahead_of_pace()
+                and left > self._llm_seconds() + a._avg_experiment_seconds())
+
     def _role_order(self) -> list[str]:
         roles = list(self.roles)
         k = self.dispatch_turn % len(roles)
@@ -799,6 +877,8 @@ class MultiAgentSearch:
                           reserved=reserved)
             # своя копия исследователя на запрос: брошенный по таймауту запрос не перепутает номера вызовов нового
             researcher = req.researcher = copy.copy(self.roles[role])
+            if hasattr(researcher, "may_retry"):
+                researcher.may_retry = self._retry_ok
 
             def call(req=req, researcher=researcher, payload=payload):
                 with self.semaphore:  # не больше AGENT_LLM_CONCURRENCY одновременных запросов
@@ -832,6 +912,8 @@ class MultiAgentSearch:
 
     def _collect(self) -> None:
         now = time.time()
+        self._collect_reviews()
+        self._collect_author()
         for role, req in list(self.inflight.items()):
             if not req.future.done():
                 started = req.started_at[0]
@@ -846,7 +928,8 @@ class MultiAgentSearch:
             try:
                 answer = req.future.result()
             except (LLMError, ValueError, ValidationError) as exc:
-                kind = "llm_error" if isinstance(exc, LLMError) else "invalid_response"
+                kind = "llm_error" if isinstance(exc, LLMError) else (
+                    "truncated" if isinstance(exc, TruncatedResponse) else "invalid_response")
                 req.status = kind
                 self._fail(role, kind, req, f"{type(exc).__name__}: {exc}")
                 continue
@@ -876,12 +959,18 @@ class MultiAgentSearch:
                    "seconds": round(time.time() - req.sent_at, 1)})
         if answer.get("analysis"):
             a.log(f"Анализ ({role}, {req.request_id}): {str(answer['analysis'])[:300]}")
-        for op in answer.get("new_operations") or []:
+        for k, op in enumerate(answer.get("new_operations") or []):
             self.new_operations.append({"role": role, "request_id": req.request_id, **op})
             self._count("new_operation")
+            if self.author is not None and role == "data":
+                self.author_ideas.append({"role": role, "request_id": req.request_id, "focus_id": req.focus_id,
+                                          "index": k, "bases": req.bases, "leader_id": req.leader_id, **op})
+                status, reason = "queued_for_author", "уйдёт автору кода после проверки каталога и изоляции"
+            else:
+                status, reason = "logged_not_executed", ("автор кода выключен (--author): исполняются только "
+                                                          "существующие декларативные операции")
             a.journal({"kind": "new_operation", "role": role, "request_id": req.request_id, **op,
-                       "status": "logged_not_executed", "reason": "новые операции предобработки отложены (MVP): "
-                                                                 "исполняются только существующие декларативные операции"})
+                       "status": status, "reason": reason})
         if answer.get("stop"):
             self.stopped.add((role, req.focus_id))
             a.log(f"Роль {role} остановила своё направление на базе {req.focus_id} (поиск продолжается)")
@@ -970,10 +1059,15 @@ class MultiAgentSearch:
             if st["change"] == key and key != "params" and st["tried"] >= 3 and st["better_than_base"] == 0:
                 raise ProposalError("rejected_rule", f"изменение «{key}» уже {st['tried']} раз было хуже базы")
 
-    def _prepare(self, req, i, item, base_id, base_spec, change, aspects, note, pid) -> Prepared | None:
+    def _prepare(self, req, i, item, base_id, base_spec, change, aspects, note, pid, allow_review: bool = True,
+                 review: dict | None = None) -> Prepared | None:
+        """Дешёвые проверки хоста -> (ревью, если нужно) -> очередь. Дубли, невалидные поля и заведомо не помещающиеся
+        в бюджет задачи на платное ревью не попадают."""
         a = self.agent
         sub_item = {**item, "change": change}
         extra = {"split_note": note, "proposal_part": pid} if note else None
+        if review:
+            extra = {**(extra or {}), "proposal_part": pid, "review": review}
         try:
             if req.role == "model":
                 self._model_rules(change, base_spec, aspects)
@@ -988,10 +1082,12 @@ class MultiAgentSearch:
             return None
         key = json.dumps(spec, sort_keys=True)  # sort_keys не трогает порядок списков: порядок операций сохраняется
         if key in a.seen_specs or key in self.queued_keys:
-            self._journal_proposal(req, i, sub_item, "duplicate", "такая полная конфигурация уже проверена или в очереди",
-                                   spec=spec, extra=extra)
+            prior = self.memory.duplicate_of(key) if self.memory is not None else None
+            why = (f"точный дубль {prior.get('exp_id') or prior['proposal_id']} (исход: {prior['status']})" if prior
+                   else "такая полная конфигурация уже проверена или в очереди")
+            self._journal_proposal(req, i, sub_item, "duplicate", why, spec=spec, extra=extra)
             return None
-        if len(self.queue) >= self.queue_size:
+        if len(self.queue) + len(self.reviews) >= self.queue_size:
             self._journal_proposal(req, i, sub_item, "dropped", f"очередь заполнена ({self.queue_size})", spec=spec, extra=extra)
             return None
         # часть разбитого предложения: своя формулировка проверяемого изменения + исходная гипотеза как контекст
@@ -1001,11 +1097,209 @@ class MultiAgentSearch:
                      base_spec=copy.deepcopy(base_spec), spec=spec, key=key, hypothesis=hyp,
                      observation=str(item.get("observation"))[:500], expected=str(item.get("expected_effect") or "")[:300],
                      interaction=str(item.get("interaction") or "")[:300], aspects=aspects,
-                     leader_at_request=req.leader_id, change=change)
-        self.queue.append(p)
-        self.queued_keys.add(key)
-        self._journal_proposal(req, i, sub_item, "queued", spec=spec, prepared=p, extra=extra)
+                     leader_at_request=req.leader_id, change=change, reviewed=not allow_review, review=review)
+        exp_s = self._expected_seconds(p)
+        left = a.remaining - a._refit_estimate() - 10
+        if exp_s > max(left, 0):
+            self._journal_proposal(req, i, sub_item, "over_budget",
+                                   f"ожидается ~{exp_s:.0f}s, а до финала {max(left, 0):.0f}s — не обучаем", spec=spec, extra=extra)
+            return None
+        if allow_review and self.reviewer is not None:
+            from agent_review import review_reasons
+
+            reasons = review_reasons(a, req.role, change, base_spec, spec, aspects, item)
+            if reasons:
+                if self.reviewer.can_review():
+                    return self._start_review(p, reasons, req, i, sub_item, extra)
+                self.reviewer.stats["skipped_limit"] += 1
+        self._enqueue(p, req, i, sub_item, extra)
         return p
+
+    def _enqueue(self, p: Prepared, req, i, sub_item, extra) -> None:
+        self.queue.append(p)
+        self.queued_keys.add(p.key)
+        self._journal_proposal(req, i, sub_item, "queued", spec=p.spec, prepared=p, extra=extra)
+
+    # ---------- этап 2: ревью ----------
+    def _start_review(self, p: Prepared, reasons: list[str], req, i, sub_item, extra) -> Prepared:
+        a = self.agent
+        rv = self.reviewer
+        rv.requests += 1
+        rv.stats["requests"] += 1
+        for r in reasons:
+            k = r.split(":")[0]
+            rv.stats["reasons"][k] = rv.stats["reasons"].get(k, 0) + 1
+        by_id = {h["id"]: h for h in a.history}
+        base = by_id.get(p.base_id) or {}
+        from agent_memory import change_signature
+        from agent_review import expected_seconds, search_seconds_left
+
+        payload = {"proposal_id": p.proposal_id, "role": p.role, "review_reasons": reasons,
+                   "hypothesis": p.hypothesis, "observation": p.observation, "expected_effect": p.expected,
+                   "interaction": p.interaction,
+                   "base": {"id": p.base_id, "spec": p.base_spec, "score": base.get("score"),
+                            "fold_scores": base.get("fold_scores"), "seconds": base.get("seconds")},
+                   "proposed_change": p.change, "normalized_change": change_signature(p.base_spec, p.spec),
+                   "aspects": p.aspects, "role_fields": list(ROLE_FIELDS[p.role]),
+                   "cost": {"expected_seconds": round(expected_seconds(a, p.spec.get("family")), 1),
+                            "search_seconds_left": round(search_seconds_left(a))},
+                   "task": {"type": a.task.task_type, "metric": a.task.metric, "maximize": a.task.maximize,
+                            "target": a.profile.get("target")},
+                   "comparable_memory": self.memory.select(p.role, p.base_id, p.base_spec, p.spec, k_same=3, k_other=3,
+                                                           k_rej=2, k_useful=2) if self.memory is not None else {}}
+        future: Future = Future()
+
+        def call():
+            with rv.lock:  # один ревью за раз, отдельно от семафора ролей
+                try:
+                    future.set_result(rv.review(payload))
+                except BaseException as exc:  # noqa: BLE001
+                    future.set_exception(exc)
+
+        threading.Thread(target=call, daemon=True).start()
+        self.queued_keys.add(p.key)
+        self.reviews[p.proposal_id] = {"p": p, "future": future, "started": time.time(), "reasons": reasons,
+                                       "req": req, "i": i, "item": sub_item, "extra": extra}
+        self._journal_proposal(req, i, sub_item, "review", "; ".join(reasons)[:300], spec=p.spec, prepared=p, extra=extra)
+        a.log(f"Ревью {p.proposal_id}: {'; '.join(reasons)[:200]}")
+        return p
+
+    def _collect_reviews(self, final: bool = False) -> None:
+        if not self.reviews:
+            return
+        a = self.agent
+        rv = self.reviewer
+        for pid, job in list(self.reviews.items()):
+            p, fut = job["p"], job["future"]
+            waited = time.time() - job["started"]
+            if not fut.done() and not final and waited <= rv.timeout:
+                continue
+            del self.reviews[pid]
+            self.queued_keys.discard(p.key)
+            rv.stats["seconds"] = round(rv.stats["seconds"] + waited, 1)
+            rec = {"kind": "review", "proposal_id": pid, "role": p.role, "reasons": job["reasons"],
+                   "seconds": round(waited, 1)}
+            outcome, answer = None, None
+            if not fut.done():
+                outcome = "timeout" if not final else "abandoned_at_stop"
+                rv.stats["timeout"] += 1
+            else:
+                try:
+                    answer = fut.result()
+                    outcome = "ok"
+                    rv.stats["ok"] += 1
+                except (LLMError,) as exc:
+                    outcome, rec["error"] = "llm_error", str(exc)[:300]
+                    rv.stats["llm_error"] += 1
+                except Exception as exc:  # noqa: BLE001 — невалидный/оборванный ответ ревьюера
+                    outcome, rec["error"] = "invalid_response", f"{type(exc).__name__}: {exc}"[:300]
+                    rv.stats["invalid_response"] += 1
+            rec["status"] = outcome
+            if final:
+                a.journal(rec)
+                if self.memory is not None:
+                    self.memory.close(pid, "not_run", "поиск завершился во время ревью")
+                continue
+            review_note = {"reasons": job["reasons"], "status": outcome}
+            new_p = None
+            if answer is not None:
+                decision = answer.get("decision", "keep")
+                rv.stats[decision] = rv.stats.get(decision, 0) + 1
+                rec.update(decision=decision, reason=answer.get("reason"), comparison=answer.get("comparison"))
+                review_note.update(decision=decision, reason=str(answer.get("reason") or "")[:300],
+                                   comparison=str(answer.get("comparison") or "")[:300])
+                change = answer.get("change") or {}
+                if decision in ("refine", "cheaper") and isinstance(change, dict) and change and change != p.change:
+                    # новая спецификация — снова через все проверки хоста; ревью второй раз не вызывается
+                    base_spec = p.base_spec
+                    foreign = sorted(set(change) - set(ROLE_FIELDS[p.role]))
+                    aspects = change_aspects(p.role, change, base_spec) if not foreign else []
+                    if foreign:
+                        rec["revision_rejected"] = f"поля {foreign} вне зоны роли {p.role}"
+                    else:
+                        new_pid = f"{pid}.r1"
+                        new_p = self._prepare(job["req"], job["i"], {**job["item"], "change": change}, p.base_id, base_spec,
+                                              change, aspects, "", new_pid, allow_review=False,
+                                              review={**review_note, "revised_from": pid})
+                        if new_p is not None:
+                            rv.stats["changed"] += 1
+                            rec["revised_to"] = new_pid
+                            if self.memory is not None:
+                                self.memory.close(pid, "revised", f"ревьюер заменил проверку на {new_pid} ({decision})")
+                        else:
+                            rec["revision_rejected"] = "уточнение не прошло проверки хоста — исполняется исходная идея"
+            a.journal(rec)
+            if new_p is None:
+                # keep, сбой или отвергнутое уточнение: исходная валидная идея идёт обычным путём, если влезает
+                p.reviewed, p.review = True, review_note
+                left = a.remaining - a._refit_estimate() - 10
+                if self._expected_seconds(p) <= max(left, 0) and p.key not in a.seen_specs:
+                    self._enqueue(p, job["req"], job["i"], job["item"], {**(job["extra"] or {}), "review": review_note})
+                elif self.memory is not None:
+                    self.memory.close(pid, "not_run", "после ревью не осталось бюджета")
+
+    # ---------- этап 3: автор кода ----------
+    def _collect_author(self, final: bool = False) -> None:
+        """Одна идея за раз в отдельном потоке: автор -> проверка в изоляции -> опыт в очереди по хешу версии."""
+        if self.author is None:
+            return
+        a = self.agent
+        job = self.author_job
+        if job is not None:
+            if not job["future"].done() and not final:
+                if time.time() - job["started"] <= self.author.llm_timeout + 6 * self.author.timeout:
+                    return
+            self.author_job = None
+            idea = job["idea"]
+            if not job["future"].done():
+                rec = {"kind": "generated_op", "status": "timeout" if not final else "abandoned_at_stop",
+                       "idea": {k: idea.get(k) for k in ("name", "description")}, "request_id": idea.get("request_id"),
+                       "reason": "автор/проверка не уложились во время — поиск продолжается"}
+            else:
+                try:
+                    rec = job["future"].result()
+                except Exception as exc:  # noqa: BLE001
+                    rec = {"kind": "generated_op", "status": "rejected", "check": "author_error",
+                           "reason": f"{type(exc).__name__}: {exc}"[:300], "request_id": idea.get("request_id")}
+            a.journal(rec)
+            a.log(f"Автор кода: {idea.get('name')} — {rec['status']} {rec.get('reason', '')[:160]}")
+            if rec.get("status") == "accepted" and not final:
+                self._queue_generated(idea, rec)
+        if final:
+            for idea in self.author_ideas:
+                a.journal({"kind": "generated_op", "status": "not_run", "idea": {"name": idea.get("name")},
+                           "request_id": idea.get("request_id"), "reason": "поиск завершился до обработки идеи"})
+            self.author_ideas.clear()
+            return
+        if self.author_job is None and self.author_ideas and a._can_start_experiment():
+            idea = self.author_ideas.popleft()
+            future: Future = Future()
+
+            def call(idea=idea):
+                try:
+                    future.set_result(self.author.handle(idea))
+                except BaseException as exc:  # noqa: BLE001
+                    future.set_exception(exc)
+
+            threading.Thread(target=call, daemon=True).start()
+            self.author_job = {"idea": idea, "future": future, "started": time.time()}
+
+    def _queue_generated(self, idea: dict, rec: dict) -> None:
+        """Проверенная операция -> обычный опыт роли data на базе, где родилась идея (качество — только по фолдам)."""
+        a = self.agent
+        bases = idea.get("bases") or {}
+        base_id = idea.get("focus_id") if idea.get("focus_id") in bases else (a.best or {}).get("id")
+        base_spec = bases.get(base_id) or (a.best or {}).get("spec")
+        if not base_spec:
+            return
+        req = Request(request_id=f"{idea.get('request_id')}.gen{idea.get('index', 0)}", role="data", focus_id=base_id,
+                      leader_id=idea.get("leader_id"), bases={base_id: base_spec}, sent_at=time.time(), future=Future())
+        change = {"features": [rec["op"]]}
+        item = {"base_experiment_id": base_id, "hypothesis": f"новая операция {rec['op'].get('name')} (версия {rec['version']}): "
+                f"{idea.get('description')}"[:500], "observation": str(idea.get("observation") or "идея роли data")[:500],
+                "expected_effect": str(idea.get("output") or "")[:300], "change": change}
+        self._prepare(req, 0, item, base_id, base_spec, change, change_aspects("data", change, base_spec), "",
+                      f"{req.request_id}.0", allow_review=False)
 
     # ---------- исполнение ----------
     def _expected_seconds(self, p: Prepared) -> float:
@@ -1056,7 +1350,7 @@ class MultiAgentSearch:
             meta={"role": p.role, "proposal_id": p.proposal_id, "base_id": p.base_id, "request_id": p.request_id,
                   "observation": p.observation, "expected_effect": p.expected, "interaction": p.interaction,
                   "aspects": p.aspects, "leader_at_request": p.leader_at_request, "leader_at_run": leader,
-                  "base_is_leader_at_run": p.base_id == leader})
+                  "base_is_leader_at_run": p.base_id == leader, **({"review": p.review} if p.review else {})})
         self.runs += 1
         if p.base_id != leader:
             self.alt_runs += 1
@@ -1066,6 +1360,11 @@ class MultiAgentSearch:
         self.portfolio.record_result(p.base_id, record, a.task.maximize)
         if record.get("outcome") == "improved":
             self.role_stats[p.role]["improved"] += 1
+        if self.memory is not None:
+            self.memory.close(p.proposal_id, "measured", record=record, role=p.role, request_id=p.request_id,
+                              base_id=p.base_id, base_spec=p.base_spec, hypothesis=p.hypothesis,
+                              observation=p.observation, change=p.change, aspects=p.aspects,
+                              review=p.review, leader_at_request=p.leader_at_request)
         self._after_run(record)
         return record
 
@@ -1139,6 +1438,11 @@ class MultiAgentSearch:
                 a.journal({"kind": "proposal", "proposal_id": p.proposal_id, "role": p.role, "request_id": p.request_id,
                            "base_experiment_id": p.base_id, "status": "not_run", "reason": "закончился бюджет поиска"})
                 self._count("not_run")
+                if self.memory is not None:  # не обучалась — не свидетельство против гипотезы
+                    self.memory.close(p.proposal_id, "not_run", "закончился бюджет поиска")
+        # Ревью и автор в полёте не задерживают финал: фиксируем конечный статус и выходим, не дожидаясь ответа.
+        self._collect_reviews(final=True)
+        self._collect_author(final=True)
 
     def _wait(self, seconds: float) -> None:
         futures = [r.future for r in self.inflight.values()]
@@ -1157,6 +1461,11 @@ class MultiAgentSearch:
                 "runs_on_alternatives": self.alt_runs, "bases_used": sorted(self.bases_used),
                 "focus_switches": self.focus_switches, "unique_ok_experiments": len(ok),
                 "new_operations_logged": len(self.new_operations),
+                "stages": {"memory_in_context": self.use_memory, "review": self.reviewer is not None,
+                           "author": self.author is not None},
+                "hypothesis_memory": self.memory.summary() if self.memory is not None else None,
+                "review": self.reviewer.stats if self.reviewer is not None else None,
+                "author": ({**self.author.stats, "isolation": self.author.isolation()} if self.author is not None else None),
                 "portfolio_final": [{"id": b["id"], "role": b.get("role_in_portfolio"), "family": b["spec"].get("family"),
                                      "score": round(b["score"], 6), **self.portfolio.stat(b["id"])}
                                     for b in self.portfolio.bases()]}

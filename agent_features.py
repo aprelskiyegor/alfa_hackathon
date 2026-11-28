@@ -70,7 +70,21 @@ def _existing(df, cols):
 # пропусками). Их статистика считается только по строкам ref_rows — тем, что известны в момент прогноза
 # (fit-часть фолда; в финале — весь train), а к остальным строкам (valid/test) только применяется.
 # Построчные операции (ratio, diff, log1p, combine, row_stats…) от этого не зависят.
-FITTED_OPS = {"freq_encode", "group_stats", "bin"}
+FITTED_OPS = {"freq_encode", "group_stats", "bin", "generated"}
+
+# Операции от автора кода (этап 3): версия (хеш кода) -> {"by_ref": {ключ строк fit -> DataFrame для train+test}}.
+# Заполняет только agent_author после проверок в изоляции: fit — по тем же строкам, что и у остальных операций
+# (fit-часть каждого фолда, в финале — train), transform — по всем строкам. Здесь столбцы только подключаются.
+GENERATED: dict[str, dict] = {}
+
+
+def ref_key(ref_rows) -> str:
+    """Ключ набора строк fit: None (все строки) -> 'all'."""
+    import hashlib
+
+    if ref_rows is None:
+        return "all"
+    return hashlib.md5(np.asarray(ref_rows, dtype=np.int64).tobytes()).hexdigest()
 
 
 def needs_fit(ops) -> bool:
@@ -195,6 +209,17 @@ def apply_ops(df: pd.DataFrame, cat_cols: list[str], ops: list[dict],
                 codes = np.searchsorted(inner, x.to_numpy(float), side="left").astype(float)
                 codes[x.isna().to_numpy()] = np.nan
                 df[f"{c}__bin"] = codes
+        elif kind == "generated":
+            entry = GENERATED.get(str(op.get("version")))
+            if entry is None:
+                raise ValueError(f"generated: версия {op.get('version')} не зарегистрирована хостом")
+            cols = entry["by_ref"].get(ref_key(ref))
+            if cols is None:
+                raise ValueError("generated: для этих строк fit столбцы не посчитаны в изоляции")
+            if len(cols) != len(df):
+                raise ValueError("generated: число строк не совпадает с train+test")
+            for c in cols.columns:
+                df[c] = cols[c].to_numpy()
         elif kind == "custom":
             code = op["code"]
             _check_custom(code)

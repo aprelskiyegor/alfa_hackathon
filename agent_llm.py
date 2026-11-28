@@ -27,6 +27,7 @@ class LLM:
     last_note = property(lambda s: getattr(s._local, "note", ""), lambda s, v: setattr(s._local, "note", v))
     last_prompt_tokens = property(lambda s: getattr(s._local, "prompt_tokens", 0),
                                   lambda s, v: setattr(s._local, "prompt_tokens", v))
+    last_usage = property(lambda s: getattr(s._local, "usage", {}), lambda s, v: setattr(s._local, "usage", v))
 
     def __init__(self, timeout: float | None = None, max_total_tokens: int | None = None):
         self._local = threading.local()
@@ -46,6 +47,11 @@ class LLM:
         # Для локальной Ollama окно = num_ctx (вход и выход вместе), ответ — прежние 4000.
         self.context_tokens = int(os.getenv("AGENT_CONTEXT_TOKENS") or (self.num_ctx if ollama else 64000))
         self.max_output_tokens = int(os.getenv("AGENT_MAX_OUTPUT_TOKENS") or (4000 if ollama else 8192))
+        if not ollama:  # жёсткие пределы API: больше не бывает, даже если переменная окружения просит
+            from agent_budget import INPUT_LIMIT, OUTPUT_LIMIT
+
+            self.context_tokens = min(self.context_tokens, INPUT_LIMIT)
+            self.max_output_tokens = min(self.max_output_tokens, OUTPUT_LIMIT)
         # рассуждения тратят тот же лимит ответа: у API больше 8192 не бывает
         self.think_tokens = int(os.getenv("AGENT_THINK_TOKENS") or (16000 if ollama else self.max_output_tokens))
         self.last_reasoning = ""
@@ -103,16 +109,20 @@ class LLM:
         OpenAI-совместимый API — в `response_format`, только при AGENT_STRUCTURED=1. Если провайдер отвергнет response_format/extra_body (HTTP 400) — повтор без них."""
         self.last_reasoning = self.last_finish = self.last_note = ""
         self.last_prompt_tokens = 0
+        self.last_usage = {}
         max_tokens = min(max_tokens or self.max_output_tokens, self.max_output_tokens)
         think, answer_tokens = self.think, max_tokens
         if think:
             max_tokens = max(max_tokens, self.think_tokens)
             if self.provider != "ollama":
                 max_tokens = min(max_tokens, self.max_output_tokens)  # жёсткий потолок выхода API
-        chars = sum(len(str(m.get("content", ""))) for m in messages)
-        if self.provider != "ollama" and chars / self.CHARS_PER_TOKEN > self.context_tokens:
-            # не платим за заведомый отказ провайдера: запрос не влезет в окно входа
-            raise LLMError(f"запрос ~{chars / self.CHARS_PER_TOKEN:.0f} токенов больше окна {self.context_tokens}")
+        if self.provider != "ollama":
+            from agent_budget import count_tokens
+
+            n_in, method = count_tokens(messages)
+            if n_in > self.context_tokens:
+                # не платим за заведомый отказ провайдера: запрос не влезет в окно входа
+                raise LLMError(f"запрос ~{n_in} токенов ({method}) больше окна {self.context_tokens}")
         if not self.available:
             raise LLMError("LLM недоступна: нет OPENAI_MODEL или исчерпан бюджет токенов/рублей")
         if self.provider == "ollama":
@@ -165,6 +175,10 @@ class LLM:
                     self.used_tokens += int(usage.get("total_tokens") or
                                             (sum(len(m["content"]) for m in messages) + max_tokens) // 3)
                 self.last_prompt_tokens = int(usage.get("prompt_tokens") or 0)
+                from agent_budget import calibrate, usage_breakdown
+
+                self.last_usage = usage_breakdown(usage)
+                calibrate(messages, self.last_prompt_tokens)
                 message = data["choices"][0]["message"]
                 content = self._remember(message, message.get("reasoning") or message.get("reasoning_content"),
                                          data["choices"][0].get("finish_reason"))

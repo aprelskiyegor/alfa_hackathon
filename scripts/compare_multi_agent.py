@@ -117,6 +117,10 @@ def prepare(task_dir: Path, out: Path, meta: dict, args) -> dict:
 
 # ---------------------------------------------------------------- запуск и оценка файла
 
+MULTI_MODES = {"multi": ("0", "0", "0"), "memory": ("1", "0", "0"), "review": ("1", "1", "0"),
+               "author": ("1", "1", "1")}
+
+
 def run_mode(mode: str, out: Path, budget: float, seed: int, env: dict) -> dict:
     work = out / f"work_{mode}"
     run_dir = out / f"run_{mode}"
@@ -131,9 +135,12 @@ def run_mode(mode: str, out: Path, budget: float, seed: int, env: dict) -> dict:
         cmd.append("--offline")
     elif mode == "control":
         env["AGENT_MULTI_AGENT"] = "0"
-    elif mode == "multi":
+    elif mode in MULTI_MODES:
+        # текущий multi-agent -> память -> память + ревью -> память + ревью + автор: одна модель API, данные, фолды
+        # и бюджет; меняется только переключатель этапа
         env["AGENT_MULTI_AGENT"] = "1"
         cmd.append("--multi-agent")
+        env.update({k: v for k, v in zip(("AGENT_MEMORY", "AGENT_REVIEW", "AGENT_AUTHOR"), MULTI_MODES[mode])})
     started = time.time()
     with open(out / f"{mode}.stderr", "w") as err, open(out / f"{mode}.stdout", "w") as so:
         code = subprocess.call(cmd, cwd=work, env=env, stdout=so, stderr=err)
@@ -229,7 +236,38 @@ def collect(run_dir: Path) -> dict:
             "by_source": {k: {"runs": len(v), "ok": sum(x.get("status") == "ok" for x in v),
                               "improved": sum(x.get("outcome") == "improved" for x in v)} for k, v in by_source.items()},
             "role_requests": {s: sum(r.get("status") == s for r in requests) for s in {r.get("status") for r in requests}},
-            "llm": report.get("llm"), "elapsed": report.get("elapsed_seconds"), "multi_agent": report.get("multi_agent")}
+            "llm": report.get("llm"), "elapsed": report.get("elapsed_seconds"), "multi_agent": report.get("multi_agent"),
+            **hypothesis_metrics(run_dir)}
+
+
+def hypothesis_metrics(run_dir: Path) -> dict:
+    """Метрики пользы памяти/ревью/автора по журналу (старый формат тоже читается):
+    повторы и почти эквивалентные опыты (число и секунды), содержательно разные проверки, исходы гипотез,
+    сколько ревью реально изменили постановку и сколько времени на них ушло, полезные операции автора."""
+    from agent_memory import HypothesisMemory
+
+    try:
+        mem = HypothesisMemory.from_journal(run_dir / "experiments.jsonl")
+        out = {"hypotheses": mem.summary()}
+    except Exception as exc:  # noqa: BLE001
+        out = {"hypotheses_error": f"{type(exc).__name__}: {exc}"}
+    journal = [json.loads(x) for x in (run_dir / "experiments.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
+    reviews = [r for r in journal if r.get("kind") == "review"]
+    if reviews:
+        revised = {r.get("revised_to") for r in reviews if r.get("revised_to")}
+        runs = {r.get("proposal_id"): r for r in journal if "id" in r and r.get("proposal_id")}
+        out["review"] = {"calls": len(reviews), "changed_setup": len(revised), "seconds": round(sum(r.get("seconds") or 0 for r in reviews), 1),
+                         "statuses": {s: sum(r.get("status") == s for r in reviews) for s in {r.get("status") for r in reviews}},
+                         "revised_improved_vs_base": sum(bool((runs.get(p) or {}).get("vs_base", {}).get("confirmed")) for p in revised)}
+    gen = [r for r in journal if r.get("kind") == "generated_op"]
+    if gen:
+        accepted = {r.get("version") for r in gen if r.get("status") == "accepted"}
+        used = [r for r in journal if "id" in r and any(op.get("op") == "generated" for op in (r.get("spec") or {}).get("features", []))]
+        out["author"] = {"ideas": len(gen), "statuses": {s: sum(r.get("status") == s for r in gen) for s in {r.get("status") for r in gen}},
+                         "accepted_versions": sorted(v for v in accepted if v),
+                         "experiments_with_generated": len(used),
+                         "useful": sum(bool((r.get("vs_base") or {}).get("confirmed")) or r.get("outcome") == "improved" for r in used)}
+    return out
 
 
 def diagnostic_refit(run_dir: Path, out: Path, seed: int, meta: dict, id_col: str, labels: pd.DataFrame) -> dict:
@@ -265,7 +303,7 @@ def main() -> None:
     ap.add_argument("out_dir")
     ap.add_argument("--budget", type=float, default=600)
     ap.add_argument("--seed", type=int, default=42)
-    ap.add_argument("--modes", default="offline,control,multi")
+    ap.add_argument("--modes", default="offline,control,multi", help="offline,control,multi,memory,review,author")
     ap.add_argument("--scenario", default="auto", choices=["auto", "time", "group", "stratified", "random"])
     ap.add_argument("--holdout", type=float, default=0.2)
     ap.add_argument("--holdout-by", default=None, help="столбец времени: holdout = последние периоды")
