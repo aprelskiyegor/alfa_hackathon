@@ -11,14 +11,15 @@ import copy
 import difflib
 import json
 import os
+import re
 from pathlib import Path
 import time
 
 import numpy as np
 
-from agent_context import ContextOverflow, Meter, build_context, limits, retry_messages, role_order
+from agent_context import ContextOverflow, Meter, build_context, default_prompt_chars, limits, retry_messages, role_order
 from agent_features import OPS_DOC, TARGET_OPS_DOC
-from agent_llm import LLM, extract_json
+from agent_llm import LLM, LLMError, extract_json
 from agent_models import valid_params
 from agent_schemas import ExperimentSpec, Proposal, ValidationError, format_validation_error, proposal_json_schema
 
@@ -225,6 +226,11 @@ def _tried_summary(history: list[dict], limit: int = 60) -> list[str]:
     return out
 
 
+# Ответ провайдера «запрос длиннее окна модели» (OpenAI-совместимые API и vLLM пишут по-разному)
+_CONTEXT_ERROR = re.compile(r"context[ _-]?(length|window)|maximum context|too (long|many tokens)|"
+                            r"exceeds? .{0,40}(context|token)|prompt is too long|max_model_len", re.I)
+
+
 class LLMResearcher:
     name = "llm"
 
@@ -239,6 +245,9 @@ class LLMResearcher:
         self.round_no = 0
         self.last_role: str | None = None
         self.last_context: dict | None = None  # диагностика сборки последнего запроса
+        # лимит запроса: 72 тыс. символов для API, 36 тыс. для Ollama; уменьшается, если провайдер скажет,
+        # что запрос не влез в окно модели
+        self.prompt_chars = default_prompt_chars(getattr(llm, "provider", None))
 
     def _record(self, started, messages, **extra) -> None:
         if self.run_dir is None:
@@ -340,7 +349,7 @@ class LLMResearcher:
             role = self.roles[self.round_no % len(self.roles)]
             self.round_no += 1
             try:
-                content, diag = build_context(state, role, system, self.meter)
+                content, diag = build_context(state, role, system, self.meter, total_chars=self.prompt_chars)
             except ContextOverflow as exc:
                 # обязательный минимум не влезает: причину — в журнал вызовов, раунд — offline-плейбуку
                 self._record_overflow(getattr(exc, "diagnostics", {}), str(exc))
@@ -348,12 +357,23 @@ class LLMResearcher:
                 raise
         self.last_role, self.last_context = diag.get("role"), diag
         messages = [{"role": "system", "content": system}, {"role": "user", "content": content}]
-        text = self._chat(messages, context=diag)
+        try:
+            text = self._chat(messages, context=diag)
+        except LLMError as exc:
+            # Запрос не влез в окно модели (HTTP 400 «context length»): лимит -40%, тот же раунд собираем заново.
+            if diag.get("role") == "legacy" or not _CONTEXT_ERROR.search(str(exc)) or self.prompt_chars <= 20000:
+                raise
+            self.prompt_chars = int(self.prompt_chars * 0.6)
+            self.log(f"Запрос не влез в окно модели — лимит запроса теперь {self.prompt_chars} символов")
+            content, diag = build_context(state, diag["role"], system, self.meter, total_chars=self.prompt_chars)
+            self.last_context = diag
+            messages = [{"role": "system", "content": system}, {"role": "user", "content": content}]
+            text = self._chat(messages, context={**diag, "shrunk_after_context_error": True})
         try:
             answer = Proposal.model_validate(extract_json(text))
         except (ValueError, ValidationError) as exc:
             detail = format_validation_error(exc) if isinstance(exc, ValidationError) else str(exc)
-            retry = retry_messages(messages, text, detail, limits(self.meter))
+            retry = retry_messages(messages, text, detail, limits(self.meter, self.prompt_chars))
             retry_diag = {**diag, "retry": True, "total_chars": sum(len(m["content"]) for m in retry)}
             answer = Proposal.model_validate(extract_json(self._chat(retry, context=retry_diag)))
         return {"analysis": answer.analysis[:2000],

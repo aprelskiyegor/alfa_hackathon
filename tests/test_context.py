@@ -168,7 +168,7 @@ def test_retry_after_schema_error_fits_budget():
         llm = StubLLM(["это не JSON " * 20000, VALID], prompt_tokens=11000)
         researcher = LLMResearcher(llm, lambda m: None, Path(tmp))
         researcher.propose(state)
-        total = limits()["total_chars"]
+        total = limits(total_chars=researcher.prompt_chars)["total_chars"]
         assert len(llm.sent) == 2
         for messages in llm.sent:
             assert sum(len(m["content"]) for m in messages) <= total

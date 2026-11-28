@@ -53,7 +53,9 @@ class LLM:
         # (0 из 3 целых ответов с рассуждениями, 1 из 3 без них; без схемы — 3 из 3). JSON проверяет pydantic.
         self.structured = os.getenv("AGENT_STRUCTURED", "1" if self.provider == "ollama" else "0") != "0"
         self.timeout = timeout or float(os.getenv("AGENT_LLM_TIMEOUT", 900 if self.provider == "ollama" else 240))
-        self.max_total_tokens = max_total_tokens or int(os.getenv("AGENT_MAX_TOKENS", 400_000))
+        # Токены — страховка от бесконечного цикла, а не основной лимит: им служат рубли (AGENT_MAX_COST).
+        # 400 тыс. отключали LLM на 44-й минуте при 11.6 ₽ из 25 (≈2.5 ₽ за 100 тыс. токенов у API организаторов).
+        self.max_total_tokens = max_total_tokens or int(os.getenv("AGENT_MAX_TOKENS", 1_500_000))
         self.used_tokens = 0
         self.calls = 0
         self.last_prompt_tokens = 0

@@ -383,9 +383,17 @@ class Meter:
                 "chars_per_token_now": round(self.chars_per_token, 3)}
 
 
-def limits(meter: Meter | None = None) -> dict:
+def default_prompt_chars(provider: str | None = None) -> int:
+    """Лимит запроса в символах. API организаторов (окно модели десятки тысяч токенов) — 72 тыс. символов
+    (~24 тыс. токенов); локальная Ollama с окном 16 тыс. токенов — 36 тыс. Явно: AGENT_PROMPT_CHARS."""
+    if os.getenv("AGENT_PROMPT_CHARS"):
+        return int(os.getenv("AGENT_PROMPT_CHARS"))
+    return 36000 if provider == "ollama" else 72000
+
+
+def limits(meter: Meter | None = None, total_chars: int | None = None) -> dict:
     """Лимит всего запроса (system + user) и резерв под повтор после ошибки JSON."""
-    total = int(os.getenv("AGENT_PROMPT_CHARS", 36000))
+    total = int(total_chars or os.getenv("AGENT_PROMPT_CHARS") or 36000)
     tokens = os.getenv("AGENT_PROMPT_TOKENS")
     if tokens and meter is not None:  # лимит в токенах -> символы по калиброванному коэффициенту, с запасом 5%
         total = min(total, int(float(tokens) * meter.chars_per_token * 0.95))
@@ -444,7 +452,7 @@ def _best_levels(best) -> list:
 
 
 def build_context(state: dict, role_name: str, system: str, meter: Meter | None = None,
-                  max_items: int | None = None) -> tuple[str, dict]:
+                  max_items: int | None = None, total_chars: int | None = None) -> tuple[str, dict]:
     """(текст user-сообщения, диагностика). Не меняет state и записи истории.
 
     Raises ContextOverflow, если обязательный минимум вместе с system больше лимита."""
@@ -452,17 +460,19 @@ def build_context(state: dict, role_name: str, system: str, meter: Meter | None 
 
     role = ROLES[role_name]
     meter = meter or Meter()
-    lim = limits(meter)
+    lim = limits(meter, total_chars)
     history = state.get("history") or []
     index = ExperimentIndex(history)
     by_id = {e.id: index.records[e.position] for e in index.entries}
+    if max_items is None and lim["total_chars"] > 50000:
+        max_items = role.max_items * 2  # окно позволяет — больше опытов, лишнее срежет план сокращения
     ranked = select_experiments(index, role, state, max_items=max_items)
 
     def exp_level(n: int, detail: str):
         return [_experiment_item(by_id[e.id], e, detail) for e in ranked[:n]]
 
     k = len(ranked)
-    exp_levels = [exp_level(k, "full"), exp_level(min(k, 16), "full"), exp_level(min(k, 12), "full"),
+    exp_levels = [exp_level(k, "full"), exp_level(min(k, 24), "full") if k > 24 else exp_level(min(k, 16), "full"), exp_level(min(k, 12), "full"),
                   exp_level(min(k, 12), "short"), exp_level(min(k, 8), "short"), exp_level(min(k, 5), "short"),
                   exp_level(min(k, 2), "short")]
     profile = state.get("profile") or {}
