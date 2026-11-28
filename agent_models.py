@@ -71,16 +71,6 @@ def _prepare(X: pd.DataFrame, cats: list[str], family: str) -> pd.DataFrame:
     return X
 
 
-def _align_categories(frames: list[pd.DataFrame], cats: list[str]) -> list[pd.DataFrame]:
-    """Одинаковые коды категорий во всех частях (fit/valid/test)."""
-    for c in cats:
-        if c in frames[0].columns and str(frames[0][c].dtype) == "category":
-            union = pd.api.types.union_categoricals([f[c] for f in frames]).categories
-            for f in frames:
-                f[c] = f[c].cat.set_categories(union)
-    return frames
-
-
 class Model:
     """Обёртка: одна спецификация -> обучение/предсказание; помнит лучшую итерацию."""
 
@@ -175,7 +165,7 @@ class Model:
 
     # --- обучение ---
     def fit(self, X: pd.DataFrame, y, cats: list[str], X_extra: list[pd.DataFrame] = (), seconds: float = 600,
-            n_estimators: int | None = None) -> "Model":
+            n_estimators: int | None = None, stopping_rows=None) -> "Model":
         """Если n_estimators не задан — early stopping на внутреннем куске (10%) обучающей части.
 
         Валидационная выборка хоста в обучении НЕ участвует — иначе её скор оптимистичен.
@@ -203,9 +193,7 @@ class Model:
             base = self._base(X)
         y_enc = self._y_forward(y, base)
         Xp = _prepare(X, self.cats, self.family)
-        self._extra_template = [_prepare(e, self.cats, self.family) for e in X_extra]
         if self.family != "catboost":
-            _align_categories([Xp, *self._extra_template], self.cats)
             self._categories = {c: Xp[c].cat.categories for c in self.cats if str(Xp[c].dtype) == "category"}
         weights = _sample_weight(np.asarray(y), self.spec.get("class_weight", "none")) \
             if self.task.task_type == "classification" else None
@@ -216,11 +204,21 @@ class Model:
             weights = w_mape / w_mape.mean()
 
         use_es = n_estimators is None and self.family in {"lightgbm", "catboost", "xgboost"}
-        if use_es:
+        if use_es and stopping_rows is not None:
+            tr, es = stopping_rows
+        elif use_es and len(Xp) >= 3:
             strat = y_enc if self.task.task_type == "classification" and np.bincount(y_enc).min() >= 2 else None
-            tr, es = train_test_split(np.arange(len(Xp)), test_size=0.1, random_state=self.seed, stratify=strat)
+            n_stop = max(1, int(np.ceil(.1 * len(Xp))))
+            if strat is not None and min(n_stop, len(Xp) - n_stop) < self.n_classes:
+                strat = None
+            tr, es = train_test_split(np.arange(len(Xp)), test_size=n_stop, random_state=self.seed, stratify=strat)
+            if self.task.task_type == "classification" and len(np.unique(y_enc[tr])) < len(np.unique(y_enc)):
+                tr, es = np.arange(len(Xp)), None
         else:
             tr, es = np.arange(len(Xp)), None
+        if stopping_rows is not None and self.family == "histgb" and n_estimators is None:
+            # sklearn 1.5 has no external validation-set argument for HistGradientBoosting.
+            n_estimators = min(300, int(self.params["max_iter"]))
         w_tr = weights[tr] if weights is not None else None
         getattr(self, f"_fit_{self.family}")(Xp, y_enc, tr, es, w_tr, weights, budget, n_estimators)
         return self
@@ -369,7 +367,7 @@ class Model:
     def _fit_linear(self, X, y, tr, es, w_tr, w, budget, n_estimators):
         from sklearn.linear_model import LogisticRegression, Ridge
         from sklearn.pipeline import make_pipeline
-        from sklearn.preprocessing import StandardScaler
+        from sklearn.preprocessing import PolynomialFeatures, StandardScaler
 
         Xn = self._linear_matrix(X, fit=True)
         # power=True: Йео-Джонсон делает скошенные признаки ближе к нормальным — линейной модели это важно
@@ -381,13 +379,22 @@ class Model:
             Xn = np.clip(np.nan_to_num(Xn, nan=0.0), -1e6, 1e6)
         else:
             scaler = StandardScaler()
+        self._linear_active = None
+        expansion = []
+        if self.params.get("quadratic"):
+            if self.cats or len(X.columns) > 16 or len(X) > 10000:
+                raise ValueError("quadratic linear model requires at most 16 numeric columns and 10000 rows")
+            active = np.any(Xn != Xn[0], axis=0)
+            self._linear_active = active if active.any() else np.ones(Xn.shape[1], dtype=bool)
+            Xn = Xn[:, self._linear_active]
+            expansion = [PolynomialFeatures(2, include_bias=False), StandardScaler()]
         if self.task.task_type == "classification":
             # sklearn не прервать посреди fit: многоклассовая логрегрессия на 70 тыс. строк шла 910 с при бюджете
             # опыта 600 и съедала время всего запуска. Линейной модели хватает подвыборки.
             if len(tr) > 20000:
                 tr = np.sort(np.random.default_rng(self.seed).choice(tr, 20000, replace=False))
                 w_tr = w[tr] if w is not None else None
-            est = make_pipeline(scaler, LogisticRegression(C=self.params.get("C", 1.0), max_iter=200, tol=1e-3))
+            est = make_pipeline(scaler, *expansion, LogisticRegression(C=self.params.get("C", 1.0), max_iter=200, tol=1e-3))
             est.fit(Xn[tr], y[tr], logisticregression__sample_weight=w_tr)
         else:
             if self.params.get("penalty") == "l1":
@@ -396,14 +403,21 @@ class Model:
                 from sklearn.linear_model import Lasso
 
                 r = float(self.params.get("l1_alpha", 0.003))
-                est = make_pipeline(scaler, Lasso(alpha=r * float(np.std(y[tr])) or 1e-3, max_iter=3000, tol=1e-3,
+                est = make_pipeline(scaler, *expansion, Lasso(alpha=r * float(np.std(y[tr])) or 1e-3, max_iter=3000, tol=1e-3,
                                                   selection="random", random_state=self.seed))
             else:
-                est = make_pipeline(scaler, Ridge(alpha=self.params.get("alpha", 1.0)))
+                est = make_pipeline(scaler, *expansion, Ridge(alpha=self.params.get("alpha", 1.0)))
             est.fit(Xn[tr], y[tr])
         self.model = est
         self.best_iteration = None
-        coef = np.abs(est[-1].coef_).reshape(-1, Xn.shape[1]).mean(axis=0)
+        coef = np.atleast_2d(np.abs(est[-1].coef_)).mean(axis=0)
+        if expansion:
+            names = np.asarray(self._lin_names)[self._linear_active]
+            powers = est[1].powers_.astype(bool)
+            self.importance = {}
+            for j, name in enumerate(names):
+                self.importance[name] = self.importance.get(name, 0.) + float(coef[powers[:, j]].sum())
+            return
         # Важность — по исходным столбцам (сумма по их индикаторам): по lin_0…lin_20 LLM не понимала, о чём речь.
         self.importance = {}
         for c, v in zip(self._lin_names, coef):
@@ -453,6 +467,8 @@ class Model:
             Xp = self._numeric_matrix(Xp)
         elif self.family == "linear":
             Xp = self._linear_matrix(Xp)
+            if self._linear_active is not None:
+                Xp = Xp[:, self._linear_active]
         if self.task.task_type == "classification":
             proba = self.model.predict_proba(Xp)
             full = np.zeros((len(X), self.n_classes))
@@ -509,7 +525,7 @@ def valid_params(family: str) -> set[str]:
 
         names |= set(inspect.signature(ExtraTreesRegressor.__init__).parameters)
     elif family == "linear":
-        names |= {"alpha", "C", "power", "penalty", "l1_alpha"}
+        names |= {"alpha", "C", "quadratic", "power", "penalty", "l1_alpha"}
     names -= {"self", "kwargs"}
     _VALID_PARAMS[family] = names
     return names

@@ -1,14 +1,8 @@
-"""Язык признаков, которым пользуется LLM.
-
-LLM не пишет весь пайплайн целиком (у Апрельского это давало много падений),
-а описывает признаки списком операций. Для нестандартных идей есть операция
-`custom` с функцией transform(df). Все операции применяются к train+test без
-таргета, поэтому утечки таргета через них нет.
-"""
+"""Ordered declarative tabular feature operators."""
 
 from __future__ import annotations
 
-import ast
+from agent_fold_ops import FittedOp, LEARNED
 
 import os
 
@@ -27,33 +21,13 @@ OPS_DOC = {
     "product": '{"op":"product","pairs":[["a","b"],...]} — a*b',
     "row_stats": '{"op":"row_stats","cols":[...],"name":"temps","stats":["mean","std","min","max"]} — статистики по строке для группы похожих столбцов',
     "combine": '{"op":"combine","cols":["a","b"]} — новая категория как конкатенация категорий',
-    "bin": '{"op":"bin","cols":[...],"q":10} — квантильная дискретизация',
-    "custom": '{"op":"custom","code":"def transform(df):\\n    df[\'new\'] = ...\\n    return df"} — произвольный pandas/numpy код; df — train+test без таргета',
+    "bin": '{"op":"bin","cols":[...],"q":10} — интервалы по fit; проверяй при признаках пороговой зависимости',
+    "cyclic": '{"op":"cyclic","cols":["hour"],"period":24} — sin/cos для известного периода',
+    "clip_quantiles": '{"op":"clip_quantiles","cols":["amount"]} — ограничивает исходную колонку по 1–99% fit',
+    "quantile_transform": '{"op":"quantile_transform","cols":["amount"],"distribution":"normal","n_quantiles":100} — добавляет ранг (uniform/normal); проверяй на линейной модели при тяжёлых хвостах',
+    "quantile_clip": '{"op":"quantile_clip","cols":["amount"],"lower":0.01,"upper":0.99} — добавляет ограниченную по fit копию; проверяй при чувствительности к выбросам',
+
 }
-
-_ALLOWED_IMPORTS = {"numpy", "pandas", "math", "re"}
-_FORBIDDEN_CALLS = {"open", "exec", "eval", "compile", "__import__", "input", "globals", "locals", "vars",
-                    "getattr", "setattr", "delattr", "exit", "quit", "breakpoint"}
-_SAFE_TO = {"to_numpy", "to_datetime", "to_numeric", "to_timedelta", "to_list", "to_frame", "to_dict", "to_period"}
-
-
-def _check_custom(code: str) -> None:
-    tree = ast.parse(code)
-    if not any(isinstance(n, ast.FunctionDef) and n.name == "transform" for n in tree.body):
-        raise ValueError("custom: нужна функция transform(df)")
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import) and any(a.name.split(".")[0] not in _ALLOWED_IMPORTS for a in node.names):
-            raise ValueError("custom: разрешены только numpy, pandas, math, re")
-        if isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] not in _ALLOWED_IMPORTS:
-            raise ValueError("custom: разрешены только numpy, pandas, math, re")
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _FORBIDDEN_CALLS:
-            raise ValueError(f"custom: нельзя вызывать {node.func.id}")
-        if not isinstance(node, ast.Attribute):
-            continue
-        writes_or_reads = (node.attr.startswith("to_") and node.attr not in _SAFE_TO) or node.attr.startswith("read_")
-        if node.attr.startswith("__") or writes_or_reads:
-            raise ValueError(f"custom: нельзя использовать .{node.attr}")
-
 
 def _num(df, col):
     return pd.to_numeric(df[col], errors="coerce")
@@ -70,7 +44,7 @@ def _existing(df, cols):
 # пропусками). Их статистика считается только по строкам ref_rows — тем, что известны в момент прогноза
 # (fit-часть фолда; в финале — весь train), а к остальным строкам (valid/test) только применяется.
 # Построчные операции (ratio, diff, log1p, combine, row_stats…) от этого не зависят.
-FITTED_OPS = {"freq_encode", "group_stats", "bin", "generated"}
+FITTED_OPS = LEARNED | {"generated", "clip_quantiles"}
 
 # Операции от автора кода (этап 3): версия (хеш кода) -> {"by_ref": {ключ строк fit -> DataFrame для train+test}}.
 # Заполняет только agent_author после проверок в изоляции: fit — по тем же строкам, что и у остальных операций
@@ -92,39 +66,8 @@ def needs_fit(ops) -> bool:
                for op in ops or [] if isinstance(op, dict))
 
 
-def _group_rank_pct(x: pd.Series, key: pd.Series, ref: np.ndarray) -> np.ndarray:
-    """Процентиль значения внутри своей группы по строкам ref (как groupby.rank(pct=True), method='average').
-    Для строк вне ref — позиция среди значений ref той же группы; новая группа или пропуск -> NaN."""
-    codes, uniq = pd.factorize(key, sort=False)
-    v = x.to_numpy(float)
-    ok_ref = np.zeros(len(v), bool)
-    ok_ref[ref] = True
-    ok_ref &= ~np.isnan(v)
-    # значение -> ранг в [0, 1) по всем строкам, чтобы склеить (группа, значение) в одно сортируемое число
-    finite = ~np.isnan(v)
-    order_vals = np.unique(v[finite])
-    pos = np.full(len(v), np.nan)
-    pos[finite] = np.searchsorted(order_vals, v[finite]) / max(len(order_vals), 1)
-    composite = codes + pos  # codes целые, pos в [0, 1)
-    ref_comp = np.sort(composite[ok_ref])
-    group_sizes = np.bincount(codes[ok_ref], minlength=len(uniq))
-    group_start = np.searchsorted(ref_comp, np.arange(len(uniq), dtype=float))
-    out = np.full(len(v), np.nan)
-    q = finite & (codes >= 0)
-    left = np.searchsorted(ref_comp, composite[q], side="left")
-    right = np.searchsorted(ref_comp, composite[q], side="right")
-    g = codes[q]
-    n = group_sizes[g]
-    start = group_start[g]
-    with np.errstate(invalid="ignore", divide="ignore"):
-        # равные значения: средний ранг; значение вне ref (нет в группе) — между соседями
-        rank = np.where(right > left, (left + right + 1) / 2.0, left + 0.5) - start
-        out[q] = np.where(n > 0, rank / n, np.nan)
-    return out
-
-
 def apply_ops(df: pd.DataFrame, cat_cols: list[str], ops: list[dict],
-              ref_rows=None) -> tuple[pd.DataFrame, list[str]]:
+              ref_rows=None, *, seed=42, notes=None) -> tuple[pd.DataFrame, list[str]]:
     """df — признаки train+test подряд. Возвращает новый df и список категориальных.
 
     ref_rows — номера строк df, по которым ОЦЕНИВАЮТСЯ статистики операций из FITTED_OPS (fit-часть фолда,
@@ -150,30 +93,11 @@ def apply_ops(df: pd.DataFrame, cat_cols: list[str], ops: list[dict],
             cols = op.get("cols") or [c for c in df.columns if seen[c].isna().any()]
             for c in _existing(df, cols):
                 df[f"{c}__isna"] = df[c].isna().astype(np.int8)
-        elif kind == "freq_encode":
-            for c in _existing(df, op["cols"]):
-                source = df[c] if ref is None else df[c].iloc[ref]
-                freq = df[c].map(source.value_counts(normalize=True, dropna=False)).astype(float)
-                df[f"{c}__freq"] = freq if ref is None else freq.fillna(0.0)  # категории, не встречавшиеся раньше
-        elif kind == "group_stats":
-            by = op["by"] if isinstance(op["by"], list) else [op["by"]]
-            _existing(df, by)
-            key = df[by].astype(str).agg("|".join, axis=1)
-            name = "_".join(by)
-            for c in _existing(df, op["cols"]):
-                x = _num(df, c)
-                grouped = x.groupby(key) if ref is None else x.iloc[ref].groupby(key.iloc[ref])
-                for stat in op.get("stats", ["mean"]):
-                    if stat == "rank_pct":
-                        df[f"{c}__rank_in_{name}"] = (grouped.rank(pct=True) if ref is None
-                                                      else _group_rank_pct(x, key, ref))
-                    elif stat in {"mean", "std", "median", "min", "max", "count"}:
-                        if ref is None:
-                            df[f"{c}__{stat}_by_{name}"] = grouped.transform(stat)
-                        else:  # статистика групп по ref, к остальным строкам — по ключу; новая группа -> NaN
-                            df[f"{c}__{stat}_by_{name}"] = key.map(grouped.agg(stat)).astype(float)
-                    if stat == "mean":
-                        df[f"{c}__dev_by_{name}"] = x - df[f"{c}__mean_by_{name}"]
+        elif kind in LEARNED:
+            state = FittedOp.fit(op, df if ref is None else df.iloc[ref], seed)
+            df = pd.concat([df, state.transform(df)], axis=1)
+            if notes is not None and state.notes:
+                notes.append({"op": kind, "columns": state.notes})
         elif kind in {"ratio", "diff", "product"}:
             for a, b in op["pairs"]:
                 _existing(df, [a, b])
@@ -195,20 +119,19 @@ def apply_ops(df: pd.DataFrame, cat_cols: list[str], ops: list[dict],
             new = "__".join(cols)
             df[new] = df[cols].astype(str).agg("|".join, axis=1)
             cats.append(new)
-        elif kind == "bin":
+        elif kind == "cyclic":
+            period = op.get("period")
+            if isinstance(period, bool) or not isinstance(period, (int, float)) or not np.isfinite(period) or period <= 1:
+                raise ValueError("cyclic: period должен быть конечным числом больше 1")
             for c in _existing(df, op["cols"]):
-                x = _num(df, c)
-                if ref is None:
-                    df[f"{c}__bin"] = pd.qcut(x, q=int(op.get("q", 10)), labels=False, duplicates="drop")
-                    continue
-                # границы — по ref; значения за пределами — в крайние корзины (как будущие строки вне диапазона)
-                values = x.iloc[ref].dropna().to_numpy(float)
-                q = int(op.get("q", 10))
-                edges = np.unique(np.quantile(values, np.linspace(0, 1, q + 1))) if len(values) else np.array([])
-                inner = edges[1:-1]
-                codes = np.searchsorted(inner, x.to_numpy(float), side="left").astype(float)
-                codes[x.isna().to_numpy()] = np.nan
-                df[f"{c}__bin"] = codes
+                angle = _num(df, c) * (2 * np.pi / period)
+                df[f"{c}__sin"] = np.sin(angle)
+                df[f"{c}__cos"] = np.cos(angle)
+        elif kind == "clip_quantiles":
+            for c in _existing(df, op["cols"]):
+                op_clip = {"op": "quantile_clip", "cols": [c], "lower": .01, "upper": .99}
+                state = FittedOp.fit(op_clip, df if ref is None else df.iloc[ref], seed)
+                df[c] = state.transform(df)[f"{c}__clip"]
         elif kind == "generated":
             entry = GENERATED.get(str(op.get("version")))
             if entry is None:
@@ -221,19 +144,7 @@ def apply_ops(df: pd.DataFrame, cat_cols: list[str], ops: list[dict],
             for c in cols.columns:
                 df[c] = cols[c].to_numpy()
         elif kind == "custom":
-            code = op["code"]
-            _check_custom(code)
-            scope = {"np": np, "pd": pd}
-            exec(compile(code, "<custom_features>", "exec"), scope)  # noqa: S102 — код проверен AST-фильтром
-            before = set(df.columns)
-            out = scope["transform"](df.copy())
-            if not isinstance(out, pd.DataFrame) or len(out) != len(df):
-                raise ValueError("custom: transform должна вернуть DataFrame той же длины")
-            df = out.reset_index(drop=True) if not out.index.equals(df.index) else out
-            for c in df.columns:
-                if c not in before and (df[c].dtype == object or str(df[c].dtype) == "category"):
-                    cats.append(c)
-            cats = [c for c in cats if c in df.columns]
+            raise ValueError("custom transform(df) has no fold-isolated fit/transform contract")
         else:
             raise ValueError(f"неизвестная операция признаков: {kind}")
     df = df.replace([np.inf, -np.inf], np.nan)
@@ -255,6 +166,33 @@ def split_target_ops(ops):
     plain = [op for op in ops or [] if op.get("op") not in TARGET_OPS_DOC]
     target = [op for op in ops or [] if op.get("op") in TARGET_OPS_DOC]
     return plain, target
+
+
+def fold_features(frame, cats, ops, fit_idx, *, y, classes, seed, time_values=None, target_rows=None):
+    """Positional row indices, deferred drops, ordered dependencies including OOF-target operations."""
+    fit_idx = np.asarray(fit_idx, dtype=int)
+    notes, drops = [], []
+    for op in ops:
+        kind = op["op"]
+        if kind == "drop":
+            drops.extend(op.get("cols", []))
+        elif kind == "custom":
+            raise ValueError("custom transform(df) has no fold-isolated fit/transform contract")
+        elif kind in FITTED_OPS:
+            frame, cats = apply_ops(frame, cats, [op], ref_rows=fit_idx, seed=seed, notes=notes)
+        elif kind in TARGET_OPS_DOC:
+            frame = apply_target_ops(frame, [op], y, len(y), fit_idx if target_rows is None else target_rows, classes, seed, time_values=time_values)
+        else:
+            if kind == "missing_flags" and not op.get("cols"):
+                cols = frame.columns[frame.iloc[fit_idx].isna().any()].tolist()
+                if not cols:
+                    continue
+                op = {**op, "cols": cols}
+            frame, cats = apply_ops(frame, cats, [op])
+    frame = frame.drop(columns=list(dict.fromkeys(drops)), errors="ignore")
+    constants = frame.columns[frame.iloc[fit_idx].nunique(dropna=False) <= 1].tolist()
+    frame = frame.drop(columns=constants)
+    return frame, [c for c in cats if c in frame], constants, notes
 
 
 def _key(df: pd.DataFrame, cols: list[str]) -> np.ndarray:
@@ -293,26 +231,32 @@ def _lag(key, times, Y, train_rows, n):
     return lag, gap
 
 
-def _encode_past(key, times, Y, rows, smoothing):
-    """Кодировка строк rows по таргетам той же сущности из строго более ранних периодов (среди rows)."""
-    k = Y.shape[1]
-    frame = pd.DataFrame(Y[rows], columns=[f"y{j}" for j in range(k)]).assign(_k=key[rows], _t=times[rows])
-    frame["_n"] = 1.0
-    agg = frame.dropna(subset=["_t"]).groupby(["_k", "_t"], sort=True).sum()
-    cum = agg.groupby(level=0).cumsum() - agg  # сумма по периодам строго раньше
-    # сглаживание к среднему тоже только по прошлому: среднее всех строк из более ранних периодов
-    by_t = frame.dropna(subset=["_t"]).drop(columns="_k").groupby("_t", sort=True).sum()
-    past_t = by_t.cumsum() - by_t
-    with np.errstate(invalid="ignore", divide="ignore"):
-        prior_t = past_t[[f"y{j}" for j in range(k)]].to_numpy() / past_t[["_n"]].to_numpy()
-    prior = pd.DataFrame(prior_t, index=by_t.index).reindex(times[rows]).to_numpy()
-    idx = pd.MultiIndex.from_arrays([key[rows], times[rows]])
-    prev = cum.reindex(idx)
-    s = np.nan_to_num(prev[[f"y{j}" for j in range(k)]].to_numpy())
-    c = np.nan_to_num(prev["_n"].to_numpy())
-    enc = (s + np.nan_to_num(prior) * smoothing) / (c[:, None] + smoothing)
-    enc[c == 0] = np.nan  # у сущности ещё нет прошлого — честный пропуск
-    return enc, c
+def _temporal_encode(key, times, Y, train_rows, smoothing):
+    """Apply cumulative group statistics from periods strictly before each row."""
+    columns = [f"value_{i}" for i in range(Y.shape[1])]
+    history = pd.DataFrame(Y[train_rows], columns=columns).assign(
+        key=key[train_rows], timestamp=times[train_rows], count=1,
+    ).dropna(subset=["timestamp"])
+    query = pd.DataFrame({"key": key, "timestamp": times, "row": np.arange(len(key))})
+    query = query.dropna(subset=["timestamp"]).sort_values("timestamp")
+    result = np.full((len(key), len(columns)), np.nan)
+    counts = np.zeros(len(key))
+    if history.empty or query.empty:
+        return result, counts
+    stats = columns + ["count"]
+    grouped = history.groupby(["key", "timestamp"], as_index=False)[stats].sum().sort_values("timestamp")
+    grouped[stats] = grouped.groupby("key", sort=False)[stats].cumsum()
+    overall = history.groupby("timestamp", as_index=False)[stats].sum()
+    overall[stats] = overall[stats].cumsum()
+    local = pd.merge_asof(query, grouped, on="timestamp", by="key", allow_exact_matches=False)
+    global_stats = pd.merge_asof(query, overall, on="timestamp", allow_exact_matches=False)
+    known = local["count"].notna().to_numpy()
+    rows = local.loc[known, "row"].to_numpy()
+    count = local.loc[known, "count"].to_numpy()
+    prior = global_stats.loc[known, columns].to_numpy() / global_stats.loc[known, "count"].to_numpy()[:, None]
+    result[rows] = (local.loc[known, columns].to_numpy() + smoothing * prior) / (count[:, None] + smoothing)
+    counts[rows] = count
+    return result, counts
 
 
 def apply_target_ops(df: pd.DataFrame, ops: list[dict], y_train: np.ndarray, n_train: int, train_rows: np.ndarray,
@@ -347,17 +291,19 @@ def apply_target_ops(df: pd.DataFrame, ops: list[dict], y_train: np.ndarray, n_t
         k = Y.shape[1] if Y.ndim == 2 else 1
         enc = np.full((len(df), k), np.nan)
         cnt = np.zeros(len(df))
-        other = np.setdiff1d(np.arange(len(df)), train_rows)
-        enc[other], cnt[other] = _encode(key[train_rows], Y[train_rows], key[other], smoothing)
-        if time_values is not None and os.getenv("AGENT_TE_TEMPORAL", "1") != "0":
-            # Временная задача: строка train видит таргеты своей сущности только из более РАННИХ периодов —
-            # так же, как будущая строка test видит прошлое. Перемешанный KFold подмешивал бы будущие метки.
-            enc[train_rows], cnt[train_rows] = _encode_past(key, np.asarray(time_values, float), Y.reshape(len(Y), -1),
-                                                            np.asarray(train_rows), smoothing)
+        if time_values is not None:
+            enc, cnt = _temporal_encode(key, np.asarray(time_values, float),
+                                        Y.reshape(len(Y), -1), train_rows, smoothing)
         else:
-            for a, b in KFold(folds, shuffle=True, random_state=seed).split(train_rows):
-                rows_a, rows_b = train_rows[a], train_rows[b]
-                enc[rows_b], cnt[rows_b] = _encode(key[rows_a], Y[rows_a], key[rows_b], smoothing)
+            enc = np.full((len(df), k), np.nan)
+            cnt = np.zeros(len(df))
+            other = np.setdiff1d(np.arange(len(df)), train_rows)
+            enc[other], cnt[other] = _encode(key[train_rows], Y[train_rows], key[other], smoothing)
+            splits = min(folds, len(train_rows))
+            if splits >= 2:
+                for a, b in KFold(splits, shuffle=True, random_state=seed).split(train_rows):
+                    rows_a, rows_b = train_rows[a], train_rows[b]
+                    enc[rows_b], cnt[rows_b] = _encode(key[rows_a], Y[rows_a], key[rows_b], smoothing)
         if classes:
             for j, c in enumerate(classes):
                 df[f"te_{name}__{c}"] = enc[:, j]

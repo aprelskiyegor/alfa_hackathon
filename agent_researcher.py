@@ -44,6 +44,8 @@ def normalize_spec(spec: dict, task, best_spec: dict | None) -> dict:
         spec = base
     if spec.get("target_transform") == "gamma" and spec.get("family", "lightgbm") != "lightgbm":
         spec = {**spec, "target_transform": "log1p"}  # gamma есть только у LightGBM; ближайшая замена
+    if any(isinstance(op, dict) and op.get("op") == "custom" for op in spec.get("features") or []):
+        raise ValueError("custom transform(df) has no fold-isolated fit/transform contract")
     try:
         checked = ExperimentSpec.model_validate(spec)
     except ValidationError as exc:
@@ -90,7 +92,7 @@ def _canonical_params(family: str, params: dict, task) -> dict:
 
     defaults = dict(DEFAULTS.get(family, {}))
     if family == "linear":  # alpha — только регрессия, C — только классификация
-        keep = {"alpha", "penalty", "power", "l1_alpha"} if task.task_type == "regression" else {"C", "power"}
+        keep = {"alpha", "penalty", "power", "l1_alpha", "quadratic"} if task.task_type == "regression" else {"C", "power", "quadratic"}
         params = {k: v for k, v in params.items() if k in keep}
     implicit = {"catboost": {"l2_leaf_reg": 3, "random_strength": 1}, "lightgbm": {"min_child_weight": 1e-3},
                 "xgboost": {"reg_lambda": 1.0, "gamma": 0.0}}.get(family, {})
@@ -390,6 +392,23 @@ class OfflineResearcher:
             add("CatBoost с нативными категориями", {"extends_best": True, "family": "catboost"})
             if imbalance >= 3:
                 add("полные balanced-веса классов", {"extends_best": True, "class_weight": "balanced"})
+        heavy = sorted((c for c, info in prof["features"].items() if info.get("tail_spread", 0) > 6),
+                       key=lambda c: -prof["features"][c]["tail_spread"])[:2]
+        for segment in diag.get("worst_segments", []):
+            c = segment.get("feature")
+            if (segment.get("error_lift", 0) >= 2 and c in prof["features"]
+                    and c not in task.cat_cols and prof["features"][c].get("nunique", 0) >= 10):
+                add(f"в диапазоне {c} непропорционально велика ошибка: проверить пороговый эффект",
+                    {"extends_best": True, "features": [{"op": "bin", "cols": [c], "q": 10}]})
+                break
+        if heavy and best.get("family") == "linear":
+            add(f"широкие хвосты {heavy}: проверить ранговый признак на той же линейной модели",
+                {"extends_best": True, "features": [{"op": "quantile_transform", "cols": heavy,
+                                                     "distribution": "normal", "n_quantiles": 100}]}, strong=True)
+        if heavy:
+            add(f"широкие хвосты {heavy}: проверить устойчивость к выбросам",
+                {"extends_best": True, "features": [{"op": "quantile_clip", "cols": heavy,
+                                                     "lower": 0.01, "upper": 0.99}]})
         if best.get("family") == "linear":
             if task.task_type == "regression" and prof.get("train_rows", 0) * max(prof.get("n_features", 100), 1) < 5e7:
                 for r in (0.003, 0.001, 0.01):

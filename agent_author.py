@@ -373,6 +373,11 @@ class CodeAuthor:
             k = ref_key(ref)
             if k in by_ref:
                 continue
+            if a.feature_scope == "fold":
+                fold, _ = a._base_for_rows(ref)
+                if not set(cols).issubset(fold.columns):
+                    raise AuthorError("contract", "в одном из фолдов отсутствуют входные колонки")
+                full = fold[cols].reset_index(drop=True)
             res = self._run("transform", impl, full, np.arange(len(full)) if ref is None else ref)
             if res["rows"] != len(full) or res["columns"] != impl["output_cols"]:
                 raise AuthorError("contract", "на полных данных нарушен контракт строк/столбцов")

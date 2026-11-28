@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -172,11 +173,6 @@ def _clean_columns(train: pd.DataFrame, test: pd.DataFrame, skip: set, dictionar
     на двоеточии в имени («special JSON characters»), а пользы от колонки без значений нет.
     id и target не трогаем — их имена нужны в submission. Возвращает {старое имя: новое}.
     """
-    # Пустая в test колонка тоже бесполезна и вредна: модель опирается на неё в train, а в test у всех строк
-    # пропуск — прогноз уходит в ветку «нет значения», которой на обучении почти не было.
-    empty = [c for c in train.columns if c not in skip and c in test.columns and test[c].isna().all()]
-    train.drop(columns=empty, inplace=True)
-    test.drop(columns=empty, inplace=True)
     renames, used = {}, set(train.columns) | set(test.columns)
     for c in list(train.columns):
         if c in skip or c not in test.columns or not _BAD_NAME_CHARS.search(str(c)):
@@ -192,7 +188,7 @@ def _clean_columns(train: pd.DataFrame, test: pd.DataFrame, skip: set, dictionar
         for old, new in renames.items():
             if old in dictionary:
                 dictionary[new] = dictionary.pop(old)
-    return {"dropped_empty": empty, "renamed": renames}
+    return {"dropped_empty": [], "renamed": renames}
 
 
 def _expand_dates(train: pd.DataFrame, test: pd.DataFrame, skip: set) -> list[str]:
@@ -215,8 +211,7 @@ def _expand_dates(train: pd.DataFrame, test: pd.DataFrame, skip: set) -> list[st
             frame[f"{c}__month"] = d.dt.month
             frame[f"{c}__day"] = d.dt.day
             frame[f"{c}__dow"] = d.dt.dayofweek
-            if (d.dt.hour.fillna(0) != 0).any():
-                frame[f"{c}__hour"] = d.dt.hour
+            frame[f"{c}__hour"] = d.dt.hour
             frame.drop(columns=[c], inplace=True)
     return found
 
@@ -237,13 +232,13 @@ def _expand_text(train: pd.DataFrame, test: pd.DataFrame, skip: set, top_words: 
         found.append(c)
         both = pd.concat([train[c], test[c]], ignore_index=True).fillna("").astype(str).str.lower()
         tokens = both.str.findall(r"\w+")
-        counts = pd.Series([t for row in tokens for t in set(row)]).value_counts()
+        counts = pd.Series([t for row in tokens.iloc[:len(train)] for t in set(row)]).value_counts()
         # При равной частоте — по алфавиту: порядок из set зависит от запуска, и CatBoost давал разный скор.
         ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
         # Самые частые слова — обычно служебные (цвета, «для», размеры): 50 самых частых при пороге 0.5% строк
         # отбрасывали слова, которые и различают классы (синтетика «категория товара»: Macro F1 0.504 -> 0.886,
         # TF-IDF + логрегрессия 0.864). Словарь шире на небольших данных, слова почти из всех строк — не признак.
-        n_docs = len(both)
+        n_docs = len(train)
         limit = int(np.clip(4e6 / max(n_docs, 1), top_words, 200))
         vocab = [w for w, k in ranked if max(5, 0.001 * n_docs) <= k <= 0.5 * n_docs][:limit]
         feats = {f"{c}__len": both.str.len(), f"{c}__words": tokens.str.len()}
@@ -261,11 +256,13 @@ def _expand_text(train: pd.DataFrame, test: pd.DataFrame, skip: set, top_words: 
             from sklearn.feature_extraction.text import TfidfVectorizer
 
             if n_docs <= 2_000_000:
-                tfidf = TfidfVectorizer(token_pattern=r"(?u)\b\w+\b", min_df=2, max_features=50000,
-                                        sublinear_tf=True, dtype=np.float32).fit_transform(both)
-                k = min(16, tfidf.shape[1] - 1)
+                vectorizer = TfidfVectorizer(token_pattern=r"(?u)\b\w+\b", min_df=2, max_features=50000,
+                                        sublinear_tf=True, dtype=np.float32)
+                tfidf = vectorizer.fit_transform(both.iloc[:n_docs])
+                k = min(16, tfidf.shape[1] - 1, tfidf.shape[0])
                 if k >= 2:
-                    comps = TruncatedSVD(n_components=k, random_state=0).fit_transform(tfidf)
+                    svd = TruncatedSVD(n_components=k, random_state=0).fit(tfidf)
+                    comps = svd.transform(vectorizer.transform(both))
                     for j in range(k):
                         feats[f"{c}__svd{j}"] = comps[:, j]
         except Exception:  # noqa: BLE001 — это добавка, без неё признаки слов всё равно есть
@@ -277,6 +274,53 @@ def _expand_text(train: pd.DataFrame, test: pd.DataFrame, skip: set, top_words: 
                 frame[name] = part[name].to_numpy()
             frame.drop(columns=[c], inplace=True)
     return found
+
+
+def add_entity_history(fit, other, event_time):
+    from agent_db import _looks_like_key
+
+    candidates = [(fit[c].nunique(), c) for c in fit if _looks_like_key(c)]
+    candidates = [pair for pair in candidates if 10 < pair[0] < len(fit) / 2]
+    for n, c in sorted(candidates, key=lambda pair: (-pair[0], pair[1]))[:6]:
+        counts = fit[c].value_counts()
+        prefix = f"hist__{c}__"
+        for frame in (fit, other):
+            frame[prefix + "total"] = frame[c].map(counts).fillna(0).where(frame[c].notna())
+        if event_time not in fit:
+            continue
+        times = pd.to_datetime(fit[event_time], errors="coerce", utc=True)
+        refs = {k: np.sort(g.dropna().to_numpy(dtype="datetime64[s]"))
+                for k, g in times.groupby(fit[c], sort=False)}
+        for frame in (fit, other):
+            t = pd.to_datetime(frame[event_time], errors="coerce", utc=True).to_numpy(dtype="datetime64[s]")
+            windows = {d: np.full(len(t), np.nan) for d in (1, 7)}
+            gap = np.full(len(t), np.nan)
+            for k, indices in frame.groupby(c, sort=False).indices.items():
+                idx = indices[~np.isnat(t[indices])]
+                ref = refs.get(k, np.array([], dtype="datetime64[s]"))
+                end = ref.searchsorted(t[idx])
+                for days, values in windows.items():
+                    values[idx] = end - ref.searchsorted(t[idx] - np.timedelta64(days, "D"))
+                known = end > 0
+                gap[idx[known]] = (t[idx[known]] - ref[end[known]-1]) / np.timedelta64(1, "h")
+            for days, values in windows.items():
+                frame[prefix + f"events_{days}d"] = values
+            frame[prefix + "hours_since_prev"] = gap
+
+
+def prepare_base(fit, other, dictionary, history=None):
+    """Learn parsing, spelling, sentinels, date detection and text vocabulary from fit only."""
+    report = clean_values(fit, other, None, None, keep_constants=True)
+    if history is not None:
+        add_entity_history(fit, other, history.get("event_time"))
+    _expand_dates(fit, other, skip=set())
+    _expand_text(fit, other, skip=set())
+    cats = []
+    for c in fit.columns:
+        dtype = str(dictionary.get(c, {}).get("dtype", "")).lower()
+        if fit[c].dtype == object or fit[c].dtype == bool or "categ" in dtype or "string" in dtype:
+            cats.append(c)
+    return fit, other, cats, report
 
 
 def discover(task_path: Path) -> tuple[Task, pd.DataFrame, pd.DataFrame]:
@@ -328,7 +372,7 @@ def discover(task_path: Path) -> tuple[Task, pd.DataFrame, pd.DataFrame]:
     # На копиях: если очистка упадёт на неожиданных данных (на Ames падала), агент работает с сырыми данными.
     try:
         clean_train, clean_test = train.copy(), test.copy()
-        values_report = clean_values(clean_train, clean_test, id_col, target)
+        values_report = clean_values(clean_train, clean_test, id_col, target, target_only=True)
         train, test = clean_train, clean_test
     except Exception as exc:  # noqa: BLE001 — очистка необязательна, решение важнее
         values_report = {"error": f"{type(exc).__name__}: {exc}"[:300]}
@@ -382,20 +426,24 @@ def discover(task_path: Path) -> tuple[Task, pd.DataFrame, pd.DataFrame]:
             output_mode = "proba"
 
     cleaning = _clean_columns(train, test, skip={id_col, target}, dictionary=dictionary)
-    _expand_dates(train, test, skip={id_col, target})
-    _expand_text(train, test, skip={id_col, target})
-    feature_cols = [c for c in test.columns if c != id_col and c in train.columns]
-    cat_cols = []
-    for c in feature_cols:
-        dtype = str(dictionary.get(c, {}).get("dtype", "")).lower()
-        if train[c].dtype == object or train[c].dtype == bool or "categ" in dtype or "string" in dtype:
-            cat_cols.append(c)
+    inputs = [c for c in test.columns if c != id_col and c in train and c != target]
+    raw = pd.concat([train[inputs], test[inputs]], ignore_index=True)
+    db_report = task_dir / "db_report.json"
+    meta = json.loads(db_report.read_text()) if db_report.is_file() else {}
+    history = meta if meta.get("fold_history") else None
+    fit, other, cat_cols, report = prepare_base(train[inputs].copy(), test[inputs].copy(), dictionary, history)
+    feature_cols = list(fit.columns)
+    train = pd.concat([train.drop(columns=inputs), fit], axis=1)
+    test = pd.concat([test.drop(columns=inputs), other], axis=1)
+    values_report.update(report)
 
     task = Task(task_dir=task_dir, description=text, train_path=train_path, test_path=test_path,
                 sample_path=sample_path, dictionary_path=dictionary_path, id_col=id_col, target=target,
                 task_type=task_type, metric=metric, output_mode=output_mode, classes=classes,
                 cat_cols=cat_cols, feature_cols=feature_cols, dictionary=dictionary)
     cleaning["values"] = values_report
+    task.history_metadata = history
+    task.raw_features = raw
     task.cleaning = cleaning
     return task, train, test
 
@@ -415,6 +463,10 @@ def profile(task: Task, train: pd.DataFrame, test: pd.DataFrame) -> dict:
             info["top"] = s.astype(str).value_counts().head(5).to_dict()
         else:
             num = pd.to_numeric(s, errors="coerce")
+            if num.nunique() >= 10:
+                q01, q25, q75, q99 = num.astype(float).quantile([.01, .25, .75, .99])
+                if q75 > q25:
+                    info["tail_spread"] = round(float((q99 - q01) / (q75 - q25)), 3)
             info.update({"min": float(np.nanmin(num)) if num.notna().any() else None,
                          "max": float(np.nanmax(num)) if num.notna().any() else None,
                          "zeros_share": round(float((num == 0).mean()), 4)})

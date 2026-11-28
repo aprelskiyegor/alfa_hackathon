@@ -11,15 +11,16 @@ Proposal — ответ исследователя целиком. Его JSON S
 from __future__ import annotations
 
 import json
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from agent_features import OPS_DOC, TARGET_OPS_DOC
+from agent_fold_ops import MAX_QUANTILE_COLS
 
 Family = Literal["lightgbm", "catboost", "xgboost", "histgb", "extratrees", "linear"]
 # "generated" — операция от автора кода (этап 3): её создаёт только хост после проверки в изоляции, роли её не видят
-OpName = Literal[tuple({**OPS_DOC, **TARGET_OPS_DOC, "generated": ""})]  # type: ignore[valid-type]
+OpName = Literal[tuple(sorted((set(OPS_DOC) | set(TARGET_OPS_DOC) | {"generated"}) - {"bin", "quantile_clip", "quantile_transform"}))]  # type: ignore[valid-type]
 
 # Это задаёт хост: потоки, seed, логирование, число деревьев (его выбирает early stopping).
 BANNED_PARAMS = {"n_jobs", "thread_count", "nthread", "num_threads", "device", "device_type", "task_type",
@@ -35,6 +36,47 @@ class FeatureOp(BaseModel):
     op: OpName
 
 
+class QuantileColumns(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    cols: list[str] = Field(min_length=1, max_length=MAX_QUANTILE_COLS)
+
+    @field_validator("cols")
+    @classmethod
+    def distinct(cls, cols):
+        if len(set(cols)) != len(cols) or any(not c for c in cols):
+            raise ValueError("expected distinct, nonempty column names")
+        return cols
+
+
+class BinOp(BaseModel):
+    # Existing declarative bin accepts integer-like q and extra metadata.
+    model_config = ConfigDict(extra="allow")
+    op: Literal["bin"]
+    cols: list[str] = Field(min_length=1)
+    q: int = Field(default=10, ge=1, le=10000)
+
+
+class QuantileTransform(QuantileColumns):
+    op: Literal["quantile_transform"]
+    distribution: Literal["uniform", "normal"]
+    n_quantiles: int = Field(default=100, ge=2, le=1000)
+
+
+class QuantileClip(QuantileColumns):
+    op: Literal["quantile_clip"]
+    lower: float = Field(ge=0, le=1, allow_inf_nan=False)
+    upper: float = Field(ge=0, le=1, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def ordered(self):
+        if self.lower >= self.upper:
+            raise ValueError("lower must be strictly smaller than upper")
+        return self
+
+
+Operation = Annotated[FeatureOp | BinOp | QuantileTransform | QuantileClip, Field(discriminator="op")]
+
+
 class ExperimentSpec(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -47,7 +89,7 @@ class ExperimentSpec(BaseModel):
     noise_filter: Literal["none", "drop2", "drop5"] = "none"
     early_stopping_rounds: int | None = Field(None, ge=20, le=1000,
                                               description="терпение early stopping; по умолчанию 100")
-    features: list[FeatureOp] = Field(default_factory=list)
+    features: list[Operation] = Field(default_factory=list)
 
     @field_validator("params", mode="before")
     @classmethod
@@ -68,6 +110,8 @@ class ExperimentSpec(BaseModel):
             if key not in seen:
                 seen.add(key)
                 out.append(op)
+        if sum(len(o.cols) for o in out if isinstance(o, QuantileColumns)) > MAX_QUANTILE_COLS:
+            raise ValueError(f"at most {MAX_QUANTILE_COLS} new continuous quantile/clip features per experiment")
         return out
 
 

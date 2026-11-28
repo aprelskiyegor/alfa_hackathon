@@ -118,26 +118,26 @@ def _sentinel(train_s: pd.Series, test_s: pd.Series) -> list:
     return out
 
 
-def clean_values(train: pd.DataFrame, test: pd.DataFrame, id_col, target, numeric_share: float = 0.95) -> dict:
+def clean_values(train: pd.DataFrame, test: pd.DataFrame, id_col, target, numeric_share: float = 0.95,
+                 *, target_only=False, keep_constants=False) -> dict:
     if os.getenv("AGENT_CLEAN", "1") == "0":  # для сравнения «с очисткой / без»
         return {}
     report = {"missing_tokens": {}, "text_to_number": {}, "unified_spelling": {}, "sentinels_to_nan": {},
               "inf_to_nan": {}, "dropped_constant": [], "target": {}, "notes": []}
     cols = [c for c in train.columns if c not in (id_col, target) and c in test.columns]
 
-    for c in cols:
+    for c in ([] if target_only else cols):
         tr, te = train[c], test[c]
-        if _is_text(tr) or _is_text(te):
+        if _is_text(tr):
             tr, n1 = _strip_missing(tr)
             te, n2 = _strip_missing(te)
             if n1 + n2:
                 report["missing_tokens"][c] = n1 + n2
-            nn_tr, nn_te = tr.dropna(), te.dropna()
+            nn_tr = tr.dropna()
             if len(nn_tr):
                 num_tr, num_te = parse_number(tr), parse_number(te)
                 ok_tr = num_tr.notna().sum() / len(nn_tr)
-                ok_te = num_te.notna().sum() / max(len(nn_te), 1)
-                if ok_tr >= numeric_share and ok_te >= numeric_share - 0.05:
+                if ok_tr >= numeric_share:
                     lost = int(tr.notna().sum() - num_tr.notna().sum() + te.notna().sum() - num_te.notna().sum())
                     report["text_to_number"][c] = {"unparsed_to_nan": lost}
                     tr, te = num_tr, num_te
@@ -150,6 +150,8 @@ def clean_values(train: pd.DataFrame, test: pd.DataFrame, id_col, target, numeri
                     tr, te, merged = _unify_case(tr, te)
                     if merged:
                         report["unified_spelling"][c] = merged
+        if pd.api.types.is_numeric_dtype(tr) and not pd.api.types.is_numeric_dtype(te):
+            te = pd.to_numeric(te, errors="coerce")
         if (pd.api.types.is_numeric_dtype(tr) and pd.api.types.is_numeric_dtype(te)
                 and not pd.api.types.is_bool_dtype(tr) and not pd.api.types.is_bool_dtype(te)):
             inf = int(np.isinf(tr.astype(float)).sum() + np.isinf(te.astype(float)).sum())
@@ -163,11 +165,14 @@ def clean_values(train: pd.DataFrame, test: pd.DataFrame, id_col, target, numeri
                                                   "share_train": round(float(tr.isin(found).mean()), 4)}
                 tr, te = tr.mask(tr.isin(found)), te.mask(te.isin(found))
         train[c], test[c] = tr, te
-        if train[c].nunique(dropna=False) <= 1:
+        if not keep_constants and train[c].nunique(dropna=False) <= 1:
             report["dropped_constant"].append(c)
     if report["dropped_constant"]:
         train.drop(columns=report["dropped_constant"], inplace=True)
         test.drop(columns=report["dropped_constant"], inplace=True)
+
+    if target is None:
+        return {k: v for k, v in report.items() if v}
 
     # --- таргет ---
     y = train[target]

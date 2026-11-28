@@ -1336,15 +1336,7 @@ def prepare(task_path: Path | None, workdir: Path, cli: dict | None = None, log=
         builder.cross_matches(exclude={target})
     except Exception as exc:
         _log(f"признаки совпадения не построены: {exc}", log)
-    try:
-        builder.entity_history(exclude={target})
-    except Exception as exc:
-        _log(f"история сущностей не построена: {exc}", log)
-    full = builder.full
-    full = full.loc[:, ~full.columns.str.startswith("__")]
-    # Константы и полностью пустые колонки бесполезны и замедляют обучение.
-    keep = [c for c in full.columns if c == id_col or full[c].nunique(dropna=True) > 1]
-    full = full[keep]
+    full = builder.full.loc[:, ~builder.full.columns.str.startswith("__")]
 
     n = len(train)
     out_train = full.iloc[:n].copy()
@@ -1381,7 +1373,7 @@ def prepare(task_path: Path | None, workdir: Path, cli: dict | None = None, log=
     report = {"database": dbname, "driver": conn.kind,
               "roles": {k: (v.name if isinstance(v, Table) else [x.name for x in v] if isinstance(v, list) else v)
                         for k, v in roles.items()},
-              "id_col": id_col, "event_time": builder.event_time, "joins": builder.report,
+              "id_col": id_col, "event_time": builder.event_time, "fold_history": True, "joins": builder.report,
               "train_shape": list(out_train.shape), "test_shape": list(out_test.shape),
               "seconds": round(time.time() - t0, 1)}
     (workdir / "db_report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")

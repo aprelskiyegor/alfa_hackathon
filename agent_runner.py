@@ -18,7 +18,7 @@ import numpy as np
 import pandas as pd
 
 from agent_diagnostics import diagnose
-from agent_features import needs_fit, apply_ops, apply_target_ops, find_entity_keys, split_target_ops
+from agent_features import fold_features, needs_fit, apply_ops, apply_target_ops, find_entity_keys, split_target_ops
 from agent_llm import LLM, LLMError
 from agent_llm_report import write as write_llm_report
 from agent_metrics import better, score
@@ -26,8 +26,8 @@ from agent_clean import summary as clean_summary
 from agent_knowledge import select as select_knowledge
 from agent_models import Model, valid_params
 from agent_researcher import LLMResearcher, OfflineResearcher, normalize_spec
-from agent_task import discover, profile
-from agent_validation import adversarial_check, choose_split
+from agent_task import discover, prepare_base, profile
+from agent_validation import adversarial_check, choose_split, stopping_split
 
 
 class Agent:
@@ -63,7 +63,8 @@ class Agent:
         self.errors: list[str] = []
         self.best: dict | None = None
         self.seen_specs: set[str] = set()
-        self.seen_inputs: dict[str, str] = {}  # отпечаток фактических входов -> exp_id
+        self.seen_inputs: dict[str, str] = {}
+        self._fold_fingerprints = {}  # отпечаток фактических входов -> exp_id
         self._columns_by_spec: dict[str, list[str]] = {}
         self._dropped_constant: list[str] = []
         self._pending_drops: list[str] = []
@@ -97,37 +98,74 @@ class Agent:
             f.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
 
     # ---------- подготовка ----------
+    def _prior_predictions(self, y, size):
+        if self.task.task_type == "regression":
+            numeric = pd.to_numeric(y, errors="coerce")
+            if self.task.metric == "mae":
+                constant = numeric.median()
+            elif self.task.metric == "rmsle" and (numeric >= 0).all():
+                constant = np.expm1(np.log1p(numeric).mean())
+            else:
+                constant = numeric.mean()
+            return np.full(size, float(constant))
+        shares = y.astype(str).value_counts(normalize=True)
+        return np.tile([shares.get(str(c), 0.0) for c in self.task.classes], (size, 1))
+
+    def _write_prior(self) -> bool:
+        self.y = self.train[self.task.target].reset_index(drop=True)
+        try:
+            self.write_submission(self._prior_predictions(self.y, len(self.test)),
+                                  note="prior (запасной, до моделей)")
+            return True
+        except Exception as exc:
+            self.log(f"Запасной submission не записан: {exc}")
+            return False
+
+    def _score_prior(self):
+        values = []
+        for fit, valid in self.split["folds"]:
+            try:
+                value = score(self.task, self.y.iloc[valid], self._prior_predictions(self.y.iloc[fit], len(valid)))
+                values.append(float(value) if np.isfinite(value) else None)
+            except ValueError:
+                values.append(None)
+        finite = [x for x in values if x is not None]
+        return {"metric": self.task.metric, "fold_scores": values,
+                "mean": float(np.mean(finite)) if finite else None}
+
     def setup(self) -> None:
         self.task, self.train, self.test = discover(self.task_path)
         t = self.task
         self.log(f"Задача: {t.task_type}, target={t.target}, метрика={t.metric} "
                  f"({'max' if t.maximize else 'min'}), признаков={len(t.feature_cols)}, категориальных={len(t.cat_cols)}")
-        self.y = self.train[t.target].reset_index(drop=True)
-        try:  # запасной ответ до любых моделей: если все обучения упадут, файл всё равно будет
-            if t.task_type == "regression":
-                prior = np.full(len(self.test), float(pd.to_numeric(self.y, errors="coerce").mean()))
-            else:
-                share = self.y.astype(str).value_counts(normalize=True)
-                prior = np.tile([share.get(str(c), 0.0) for c in t.classes], (len(self.test), 1))
-            self.write_submission(prior, note="prior (запасной, до моделей)")
-        except Exception as exc:
-            self.log(f"Запасной submission не записан: {exc}")
+        self._write_prior()
         cleaning = getattr(t, "cleaning", {})
         if cleaning.get("dropped_empty") or cleaning.get("renamed"):
             self.log(f"Колонки: удалены пустые {cleaning['dropped_empty']}, переименованы {cleaning['renamed']}")
         self.log(f"Очистка значений: {clean_summary(cleaning.get('values', {}))}")
         self.profile = profile(t, self.train, self.test)
         self.split = choose_split(t, self.train, self.test, seed=self.seed, n_folds=self.n_folds)
+        self.prior_validation = self._score_prior()
         self.log(f"Валидация: {self.split['note']}")
         if os.getenv("AGENT_SAVE_FOLDS"):  # границы фолдов — для разбора результата на стенде сравнения
             np.savez_compressed(self.run_dir / "folds.npz", **{f"fold{i}_{part}": idx for i, (fit, valid) in
                                                                enumerate(self.split["folds"])
                                                                for part, idx in (("fit", fit), ("valid", valid))})
         self.y = self.train[t.target].reset_index(drop=True)
+        self._base_cache = {}
+        self._base_cache_bytes = 0
         self.all_X = pd.concat([self.train[t.feature_cols], self.test[t.feature_cols]], ignore_index=True)
         self.n_train = len(self.train)
         col = self.split["column"]
         self.time_values = (pd.to_numeric(self.all_X[col], errors="coerce").to_numpy() if col else None)
+        group_col = self.split.get("group_column")
+        self.stopping_rows = [
+            stopping_split(self.y.iloc[fit], times=self.time_values[fit] if self.time_values is not None else None,
+                           groups=self.train[group_col].iloc[fit] if group_col else None,
+                           seed=self.seed, classification=t.task_type == "classification")
+            if self.time_values is not None or group_col else None
+            for fit, _ in self.split["folds"]
+        ]
         try:
             exclude = [self.split["column"]] if self.split["column"] else []
             self.shift = adversarial_check(t, self.train, self.test, seed=self.seed, n_jobs=self.n_jobs, exclude=exclude)
@@ -206,6 +244,30 @@ class Agent:
         if self.feature_scope == "batch" and valid_idx is not None:
             rows = np.concatenate([rows, np.asarray(valid_idx)])
         return rows
+
+    def _base_for_rows(self, rows):
+        key = np.asarray(rows, dtype=np.int64).tobytes()
+        if key in self._base_cache:
+            return self._base_cache[key]
+        raw = self.task.raw_features
+        other = np.setdiff1d(np.arange(len(raw)), rows)
+        fit, query, cats, _ = prepare_base(raw.iloc[rows].copy(), raw.iloc[other].copy(), self.task.dictionary,
+                                          self.task.history_metadata)
+        frame = pd.concat([fit, query]).reindex(raw.index)
+        size = int(frame.memory_usage(deep=True).sum()) + len(key)
+        if self._base_cache_bytes + size <= 64 * 1024**2:
+            self._base_cache[key] = frame, cats
+            self._base_cache_bytes += size
+        return frame, cats
+
+    def _fold_inputs(self, spec, ref_rows, target_rows):
+        base, cats = self._base_for_rows(ref_rows)
+        frame, cats, removed, notes = fold_features(
+            base, cats, spec.get("features", []), ref_rows, y=self.y.to_numpy(),
+            classes=self.task.classes, seed=self.seed, time_values=self.time_values, target_rows=target_rows)
+        self._pending_drops = []
+        self._dropped_constant = removed
+        return frame.iloc[:self.n_train], frame.iloc[self.n_train:], cats, notes
 
     def _plain_features(self, spec, ref_rows="final"):
         """ref_rows: "final" — статистики по всему разрешённому train (финал, описание и отпечаток опыта);
@@ -366,15 +428,12 @@ class Agent:
                 stage = "duplicate"
                 raise ValueError("такая спецификация уже проверялась")
             self.seen_specs.add(key)
-            feats, cats, target_ops = self._plain_features(spec)
-            record["applied"] = self._applied(spec, from_spec, feats)
-            fingerprint = self._fingerprint(spec, feats, cats, target_ops)
-            if fingerprint in self.seen_inputs:
-                stage = "duplicate"
-                raise ValueError(f"такая спецификация уже проверялась по сути: фактические входы и параметры "
-                                 f"совпадают с {self.seen_inputs[fingerprint]}")
-            self.seen_inputs[fingerprint] = exp_id
-            self._columns_by_spec[key] = [c for c in feats.columns if c not in self._pending_drops]
+            isolated = self.feature_scope == "fold"
+            if not isolated:
+                feats, cats, target_ops = self._plain_features(spec)
+                record["applied"] = self._applied(spec, from_spec, feats)
+            record["preprocessing"] = []
+            digests = []
             stage = "train_error"
             folds = self.split["folds"]
             limit = max(30.0, min(self.remaining - self._refit_estimate() - 10, max(90.0, 0.35 * self.time_budget)))
@@ -382,11 +441,33 @@ class Agent:
             per_fold = needs_fit(split_target_ops(spec.get("features"))[0]) and self.feature_scope != "all"
             for i, (fit_idx, valid_idx) in enumerate(folds):
                 fold_started = time.time()
-                if per_fold:  # статистики признаков — только по тому, что известно в момент прогноза этого фолда
-                    feats, cats, target_ops = self._plain_features(spec, self._ref_rows(fit_idx, valid_idx))
-                X, X_test = self._with_target_ops(feats, target_ops, fit_idx)
+                refs = self._ref_rows(fit_idx, valid_idx)
+                if isolated:
+                    X, X_test, cats, notes = self._fold_inputs(spec, refs, fit_idx)
+                    record["preprocessing"].append({"fit_rows": len(refs), "columns": X.shape[1], "notes": notes})
+                    digest = self._fingerprint(spec, pd.concat([X, X_test]), cats, [])
+                    digests.append(digest)
+                    if i == 0 and digest in self._fold_fingerprints:
+                        candidates = self._fold_fingerprints[digest]
+                        probes = [digest]
+                        for fit_probe, valid_probe in folds[1:]:
+                            x_probe, test_probe, probe_cats, _ = self._fold_inputs(
+                                spec, self._ref_rows(fit_probe, valid_probe), fit_probe)
+                            probes.append(self._fingerprint(spec, pd.concat([x_probe, test_probe]), probe_cats, []))
+                        match = candidates.get(tuple(probes))
+                        if match is not None:
+                            stage = "duplicate"
+                            raise ValueError(f"фактические входы совпадают на всех фолдах с {match}")
+                    if i == 0:
+                        record["applied"] = self._applied(spec, from_spec, X)
+                        self._columns_by_spec[key] = list(X.columns)
+                else:
+                    if per_fold:
+                        feats, cats, target_ops = self._plain_features(spec, refs)
+                    X, X_test = self._with_target_ops(feats, target_ops, fit_idx)
                 model = Model(spec, self.task, seed=self.seed, n_jobs=self.n_jobs)
-                model.fit(X.iloc[fit_idx], self.y.iloc[fit_idx], cats, seconds=limit / len(folds))
+                model.fit(X.iloc[fit_idx], self.y.iloc[fit_idx], cats, seconds=limit / len(folds),
+                          stopping_rows=self.stopping_rows[i] if isolated else None)
                 pred = model.predict(X.iloc[valid_idx])
                 value = score(self.task, self.y.iloc[valid_idx], pred)
                 if not np.isfinite(value):
@@ -447,8 +528,10 @@ class Agent:
                 model, X, X_test, fit_idx, valid_idx, pred = first
                 self.best = {"id": exp_id, "score": value, "fold_scores": fold_scores, "spec": spec,
                              "seconds": record["seconds"], "best_iteration": best_iteration, "diagnostics": diag}
-                self.write_submission(model.predict(X_test), note=f"safety ({exp_id}, обучена на fit-части)")
+                self.write_submission(model.predict(X_test), note=f"safety ({exp_id}, обучена на fit-части)", fit_y=self.y.iloc[fit_idx])
             record["status"] = "ok"
+            if isolated:
+                self._fold_fingerprints.setdefault(digests[0], {})[tuple(digests)] = exp_id
             self.fold_preds[exp_id] = preds
             if os.getenv("AGENT_SAVE_PREDS"):
                 (self.run_dir / "fold_preds").mkdir(exist_ok=True)
@@ -918,8 +1001,14 @@ class Agent:
 
     def _refit(self, record: dict, seconds: float, seed: int):
         spec = record["spec"]
-        feats, cats, target_ops = self._plain_features(spec)
-        X, X_test = self._with_target_ops(feats, target_ops, np.arange(self.n_train))
+        rows = np.arange(self.n_train)
+        if self.feature_scope == "fold":
+            X, X_test, cats, notes = self._fold_inputs(spec, rows, rows)
+            if notes:
+                self.log(f"refit preprocessing: {notes}")
+        else:
+            feats, cats, target_ops = self._plain_features(spec)
+            X, X_test = self._with_target_ops(feats, target_ops, rows)
         n_est = None
         if record.get("best_iteration"):
             scale = self.n_train / max(len(self.split["fit_idx"]), 1)
@@ -1025,7 +1114,7 @@ class Agent:
         pos = pd.Series(np.arange(len(out)), index=key.to_numpy())
         return out.iloc[pos.loc[ids.to_numpy()].to_numpy()].reset_index(drop=True)
 
-    def write_submission(self, pred, note: str) -> None:
+    def write_submission(self, pred, note: str, fit_y=None) -> None:
         t = self.task
         columns = list(pd.read_csv(t.sample_path, nrows=0).columns) if t.sample_path else [t.id_col, t.target]
         ids = self.test[t.id_col].to_numpy() if t.id_col else np.arange(len(self.test))
@@ -1041,7 +1130,7 @@ class Agent:
                 # Жёсткий клип к [min, max] train портил экстраполяцию линейной модели: одна точка test за
                 # диапазоном train дала RMSE 25.9 вместо 21.1. Деревья за диапазон и так не выходят — клип
                 # оставлен только как защита от взрыва прогноза (±50% диапазона; 0 — для неотрицательного таргета).
-                y = pd.to_numeric(self.y, errors="coerce").astype(float)
+                y = pd.to_numeric(self.y if fit_y is None else fit_y, errors="coerce").astype(float)
                 span = float(y.max() - y.min()) or 1.0
                 lo = 0.0 if y.min() >= 0 else y.min() - 0.5 * span
                 values = np.clip(np.asarray(pred, float), lo, y.max() + 0.5 * span)
@@ -1096,7 +1185,7 @@ class Agent:
                   "best": {k: v for k, v in (self.best or {}).items() if k != "diagnostics"},
                   # лидер (принят с учётом шума и допуска) и лучший по среднему CV могут различаться — оба поля
                   "best_cv_candidate": self._best_cv_candidate(),
-                  "feature_scope": self.feature_scope,
+                  "feature_scope": self.feature_scope, "prior_validation": self.prior_validation,
                   "final_refits": getattr(self, "final_refits", []),
                   "experiments": len(self.history), "elapsed_seconds": round(self.elapsed, 1),
                   "mode": "multi-agent" if self.multi_agent and self.multi_report else "single",
