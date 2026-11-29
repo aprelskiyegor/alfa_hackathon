@@ -18,7 +18,7 @@ import numpy as np
 import pandas as pd
 
 from agent_diagnostics import diagnose
-from agent_features import apply_ops, apply_target_ops, find_entity_keys, split_target_ops
+from agent_features import needs_fit, apply_ops, apply_target_ops, find_entity_keys, split_target_ops
 from agent_llm import LLM, LLMError
 from agent_llm_report import write as write_llm_report
 from agent_metrics import better, score
@@ -135,6 +135,10 @@ class Agent:
             self.entity_keys, self.te_candidates = [], []
             self.log(f"Поиск ключа сущности не удался: {exc}")
         self.profile["entity_keys"] = self.entity_keys
+        self.log(f"Протокол признаков: статистики (частоты, средние групп, бины) — по "
+                 + {"fold": "fit-части каждого фолда, в финале по всему train",
+                    "batch": "fit + прогнозируемому батчу (AGENT_FEATURE_SCOPE=batch)",
+                    "all": "train + test (AGENT_FEATURE_SCOPE=all, прежний режим)"}[self.feature_scope])
         # Лимит токенов по умолчанию выключен: на прайвате ограничение только по времени. Раньше здесь стояло
         # max(400 тыс., 250 тыс./час) ≈ 458 тыс. — это и отключало LLM на середине задачи 2. Включить: AGENT_MAX_TOKENS.
         llm = LLM(max_total_tokens=int(os.getenv("AGENT_MAX_TOKENS") or 0))
@@ -152,12 +156,36 @@ class Agent:
              "shift": self.shift, "profile": self.profile}, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
 
     # ---------- эксперимент ----------
-    def _plain_features(self, spec):
+    @property
+    def feature_scope(self) -> str:
+        """Какие строки видят статистики признаков (частоты, средние групп, границы бинов):
+        fold  — по умолчанию: fit-часть фолда; в финале — весь train. Так же, как при реальном прогнозе;
+        batch — fit + valid фолда; в финале — train + test;
+        all   — прежнее поведение: train + test всегда (только для сравнения)."""
+        scope = os.getenv("AGENT_FEATURE_SCOPE", "fold")
+        return scope if scope in ("fold", "batch", "all") else "fold"
+
+    def _ref_rows(self, fit_idx=None, valid_idx=None):
+        """Строки all_X, по которым оцениваются статистики признаков. fit_idx=None — финал / описание опыта."""
+        if self.feature_scope == "all":
+            return None
+        if fit_idx is None:
+            train = np.arange(self.n_train)
+            return train if self.feature_scope == "fold" else np.arange(len(self.all_X))
+        rows = np.asarray(fit_idx)
+        if self.feature_scope == "batch" and valid_idx is not None:
+            rows = np.concatenate([rows, np.asarray(valid_idx)])
+        return rows
+
+    def _plain_features(self, spec, ref_rows="final"):
+        """ref_rows: "final" — статистики по всему разрешённому train; массив — по этим строкам (fit-часть фолда)."""
+        if isinstance(ref_rows, str):
+            ref_rows = self._ref_rows()
         plain, target_ops = split_target_ops(spec.get("features"))
         # drop — в самом конце: иначе удалённый столбец может понадобиться ключу target_encode.
         drops = [op for op in plain if op.get("op") == "drop"]
         plain = [op for op in plain if op.get("op") != "drop"]
-        feats, cats = apply_ops(self.all_X, self.task.cat_cols, plain)
+        feats, cats = apply_ops(self.all_X, self.task.cat_cols, plain, ref_rows=ref_rows)
         self._pending_drops = sorted({c for op in drops for c in op.get("cols", [])})
         # Константы (например missing_flags по столбцу без пропусков) модели ничего не дают, но делают опыт
         # «новым» на бумаге — убираем, чтобы отпечаток входов совпал с уже проверенным.
@@ -237,7 +265,16 @@ class Agent:
         if not self.best:
             return 30.0
         ratio = self.n_train / max(len(self.split["fit_idx"]), 1)
-        single = self.best["seconds"] / len(self.split["folds"]) * ratio * 1.3
+        # по фактическим временам вероятных членов финала: лидер и лучшие опыты других семейств
+        sign = 1 if self.task.maximize else -1
+        tops: dict = {}
+        for h in self.history:
+            if h.get("status") == "ok" and h.get("seconds"):
+                fam = (h.get("spec") or {}).get("family")
+                if fam not in tops or sign * h["score"] > sign * tops[fam]["score"]:
+                    tops[fam] = h
+        slowest = max([self.best["seconds"]] + [h["seconds"] for h in tops.values()][:3])
+        single = slowest / len(self.split["folds"]) * ratio * 1.3
         # финал: несколько seed и (в длинном запуске) несколько моделей ансамбля
         seeds = max(1, int(os.getenv("AGENT_FINAL_SEEDS", 3)))
         members = 3 if self.time_budget >= 1200 and len(self.fold_preds) >= 3 else 1
@@ -273,7 +310,10 @@ class Agent:
             folds = self.split["folds"]
             limit = max(30.0, min(self.remaining - self._refit_estimate() - 10, max(90.0, 0.35 * self.time_budget)))
             fold_scores, iterations, first, preds = [], [], None, []
+            per_fold = needs_fit(split_target_ops(spec.get("features"))[0]) and self.feature_scope != "all"
             for i, (fit_idx, valid_idx) in enumerate(folds):
+                if per_fold:  # статистики признаков — только по тому, что известно в момент прогноза этого фолда
+                    feats, cats, target_ops = self._plain_features(spec, self._ref_rows(fit_idx, valid_idx))
                 X, X_test = self._with_target_ops(feats, target_ops, fit_idx)
                 model = Model(spec, self.task, seed=self.seed, n_jobs=self.n_jobs)
                 model.fit(X.iloc[fit_idx], self.y.iloc[fit_idx], cats, seconds=limit / len(folds))
@@ -809,19 +849,41 @@ class Agent:
                  f"дообучаем на всём train, до {n_seeds} seed на модель")
         ratio = self.n_train / max(len(self.split["fit_idx"]), 1)
         per_member: dict[str, list] = {m: [] for m in order}
-        # Сначала по одному seed каждому члену, потом добавляем seed по кругу — пока есть время.
+        self.final_refits = []
+
+        def write_blend(note: str) -> None:
+            done_ = [m for m in order if per_member[m]]
+            preds_ = [np.mean(per_member[m], axis=0) for m in done_]
+            blend_ = np.average(np.stack(preds_), axis=0, weights=np.asarray([counts[m] for m in done_], float))
+            self.write_submission(blend_, note=f"{note} ({ {m: len(per_member[m]) for m in done_} } seed, весь train)")
+
+        # Сначала — один полный refit и запись пригодного ответа; потом остальные члены и seed по кругу, пока есть время.
+        # Сбой или нехватка времени на следующем шаге уже не оставляет финал без файла.
+        written = False
         for round_ in range(n_seeds):
             for exp_id in order:
                 record = by_id[exp_id]
                 need = record["seconds"] / len(self.split["folds"]) * ratio * 1.3 + 5
                 if any(per_member.values()) and self.remaining - 10 < need:
+                    self.final_refits.append({"member": exp_id, "seed": self.seed + round_, "status": "skipped_no_time",
+                                              "need_seconds": round(need, 1)})
                     continue
+                started = time.time()
                 try:
                     pred, n_est = self._refit(record, seconds=max(20.0, self.remaining - 10), seed=self.seed + round_)
                     per_member[exp_id].append(pred)
+                    self.final_refits.append({"member": exp_id, "seed": self.seed + round_, "status": "ok",
+                                              "seconds": round(time.time() - started, 1), "n_estimators": n_est})
                     self.log(f"  дообучена {exp_id} seed={self.seed + round_} ({n_est} итераций)")
+                    if not written:
+                        write_blend("final-first")
+                        written = True
                 except Exception as exc:
+                    self.final_refits.append({"member": exp_id, "seed": self.seed + round_, "status": "error",
+                                              "error": str(exc)[:200]})
                     self.log(f"  дообучение {exp_id} seed={self.seed + round_} не удалось: {exc}")
+            if written and round_ < n_seeds - 1:
+                write_blend(f"final-round{round_ + 1}")
         done = [m for m in order if per_member[m]]
         if done:
             preds = [np.mean(per_member[m], axis=0) for m in done]
@@ -924,6 +986,7 @@ class Agent:
                   "final_members": getattr(self, "final_members", None),
                   "ensemble_scores": getattr(self, "ensemble_scores", None),
                   "final_notes": self.final_notes, "final_counts": self.final_counts,
+                  "feature_scope": self.feature_scope, "final_refits": getattr(self, "final_refits", []),
                   "best": {k: v for k, v in (self.best or {}).items() if k != "diagnostics"},
                   "experiments": len(self.history), "elapsed_seconds": round(self.elapsed, 1),
                   "llm": {"model": self.llm.model, "calls": self.llm.calls, "tokens": self.llm.used_tokens,

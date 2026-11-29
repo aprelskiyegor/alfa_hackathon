@@ -70,6 +70,13 @@ def _average_precision(y, proba, classes):
     return float(skm.average_precision_score(onehot, proba, average="macro"))
 
 
+def _log_loss(y, proba, classes):
+    """sklearn берёт столбцы вероятностей в порядке ОТСОРТИРОВАННЫХ меток, даже при labels=. Наши классы могут
+    идти в другом порядке (числа как строки: '10' < '2') — тогда считались не те столбцы (фикс из ветки Рузеля)."""
+    order = np.argsort(classes)
+    return float(skm.log_loss(y, np.clip(np.asarray(proba)[:, order], 1e-15, 1), labels=np.asarray(classes)[order]))
+
+
 METRICS = {
     "rmse": Metric("rmse", "regression", False, _rmse),
     "rmsle": Metric("rmsle", "regression", False, _rmsle),
@@ -109,8 +116,7 @@ METRICS = {
                        lambda y, pr, c: float(skm.accuracy_score(y, _labels(pr, c)))),
     "roc_auc": Metric("roc_auc", "classification", True, _auc),
     "average_precision": Metric("average_precision", "classification", True, _average_precision),
-    "log_loss": Metric("log_loss", "classification", False,
-                       lambda y, pr, c: float(skm.log_loss(y, np.clip(pr, 1e-15, 1), labels=c))),
+    "log_loss": Metric("log_loss", "classification", False, _log_loss),
 }
 
 

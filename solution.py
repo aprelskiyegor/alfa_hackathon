@@ -58,6 +58,27 @@ def _writable_dir(*candidates: Path) -> Path:
     return Path(tempfile.mkdtemp(prefix="agent_"))
 
 
+def _answer_names(task_path: Path | None) -> list[str]:
+    """Имена файла ответа из текста задачи, кроме submission.csv и входных файлов (train/test/sample/словарь)."""
+    import re
+
+    if task_path is None or not task_path.is_file():
+        return []
+    try:
+        text = task_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return []
+    names = []
+    for m in re.finditer(r"([\w\-]+\.csv)", text):
+        name = m.group(1)
+        window = text[max(0, m.start() - 80): m.start()].lower()
+        if name.lower() == "submission.csv" or re.search(r"train|test|sample|dictionar|словар", name, re.I):
+            continue
+        if re.search(r"результат|ответ|сохран|запиш|предсказан|прогноз|output|result|predict|submit|save", window):
+            names.append(name)
+    return list(dict.fromkeys(names))[:3]
+
+
 def _submission_paths(task_path: Path | None) -> list[Path]:
     """Основной путь + копии: явная переменная, рядом с task.md, текущий каталог."""
     paths = []
@@ -71,6 +92,11 @@ def _submission_paths(task_path: Path | None) -> list[Path]:
     if task_path is not None and task_path.exists():
         paths.append((task_path if task_path.is_dir() else task_path.parent) / "submission.csv")
     paths.append(Path.cwd() / "submission.csv")
+    # Ответ может называться иначе («Результат: predictions.csv с колонками …») — кладём копию и под этим именем.
+    for name in _answer_names(task_path):
+        if task_path is not None and task_path.exists():
+            paths.append((task_path if task_path.is_dir() else task_path.parent) / name)
+        paths.append(Path.cwd() / name)
     unique = []
     for p in paths:
         p = p.resolve()
