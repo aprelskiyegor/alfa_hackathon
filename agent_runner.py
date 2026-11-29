@@ -313,7 +313,7 @@ class Agent:
         times = [h["seconds"] for h in self.history if h["status"] == "ok"]
         return float(np.median(times)) if times else 60.0
 
-    def _refit_estimate(self) -> float:
+    def _refit_estimate(self, select: bool = True) -> float:
         if not self.best:
             return 30.0
         ratio = self.n_train / max(len(self.split["fit_idx"]), 1)
@@ -332,7 +332,66 @@ class Agent:
         seeds = max(1, int(os.getenv("AGENT_FINAL_SEEDS", 3)))
         members = 3 if self.time_budget >= 1200 and len(self.fold_preds) >= 3 else 1
         # на коротком бюджете не отдаём финалу больше трети времени: лишние seed просто не успеют
-        return min(single * seeds * members, max(single, self.time_budget / 3)) + 15
+        refit = min(single * seeds * members, max(single, self.time_budget / 3)) + 15
+        return refit + (self._select_estimate() if select else 0.0)
+
+    SELECT_CANDIDATES = 6
+
+    def _select_ratio(self) -> float:
+        """Во сколько раз обучение на отложенных окнах дороже обучения опыта на фолдах поиска (по строкам fit)."""
+        search = sum(len(f) for f, _ in self.split["folds"])
+        return sum(len(f) for f, _ in self.split.get("select_folds") or []) / max(search, 1)
+
+    def _shortlist(self, k: int | None = None) -> list[dict]:
+        """Короткий список для выбора финала: 3 лучших по CV поиска, затем лучшие других семейств, затем по CV.
+        Разные семейства нужны ансамблю, а близкие варианты лидера почти ничего не добавляют."""
+        k = k or int(os.getenv("AGENT_SELECT_CANDIDATES", self.SELECT_CANDIDATES))
+        ok = [h for h in self.history if h.get("status") == "ok" and h["id"] in self.fold_preds]
+        ok.sort(key=lambda h: h.get("score_raw", h["score"]), reverse=self.task.maximize)
+        out, families = ok[:3], {(h.get("spec") or {}).get("family") for h in ok[:3]}
+        for h in ok[3:]:
+            family = (h.get("spec") or {}).get("family")
+            if len(out) < k and family not in families:
+                out.append(h)
+                families.add(family)
+        for h in ok[3:]:
+            if len(out) < k and h not in out:
+                out.append(h)
+        return out[:k]
+
+    def _select_estimate(self) -> float:
+        """Резерв на обучение короткого списка на отложенных окнах (не больше 20% бюджета)."""
+        if not self.split.get("select_folds") or not self.best:
+            return 0.0
+        ratio = self._select_ratio()
+        need = sum(h["seconds"] * ratio * 1.2 for h in self._shortlist())
+        return min(need, 0.2 * self.time_budget)
+
+    def _train_folds(self, spec: dict, folds, limit: float, plain=None):
+        """Обучение spec на каждом фолде: (скоры, прогнозы valid, итерации, первая модель, секунды по фолдам).
+        plain — уже посчитанные признаки по всему train (feats, cats, target_ops), чтобы не строить их дважды."""
+        feats, cats, target_ops = plain if plain is not None else self._plain_features(spec)
+        fold_scores, iterations, first, preds, fold_seconds = [], [], None, [], []
+        per_fold = needs_fit(split_target_ops(spec.get("features"))[0]) and self.feature_scope != "all"
+        for i, (fit_idx, valid_idx) in enumerate(folds):
+            fold_started = time.time()
+            if per_fold:  # статистики признаков — только по тому, что известно в момент прогноза этого фолда
+                feats, cats, target_ops = self._plain_features(spec, self._ref_rows(fit_idx, valid_idx))
+            X, X_test = self._with_target_ops(feats, target_ops, fit_idx)
+            model = Model(spec, self.task, seed=self.seed, n_jobs=self.n_jobs)
+            model.fit(X.iloc[fit_idx], self.y.iloc[fit_idx], cats, seconds=limit / len(folds))
+            pred = model.predict(X.iloc[valid_idx])
+            value = score(self.task, self.y.iloc[valid_idx], pred)
+            if not np.isfinite(value):
+                raise ValueError("метрика не конечна")
+            fold_scores.append(value)
+            fold_seconds.append(round(time.time() - fold_started, 2))
+            preds.append(np.asarray(pred, dtype=np.float32))
+            if model.best_iteration:
+                iterations.append(model.best_iteration)
+            if i == 0:
+                first = (model, X, X_test, fit_idx, valid_idx, pred)
+        return fold_scores, iterations, first, preds, fold_seconds
 
     def run_experiment(self, hypothesis: str, raw_spec: dict, source: str, base_spec: dict | None = None,
                        proposal: dict | None = None, base: dict | None = None, meta: dict | None = None) -> dict:
@@ -378,26 +437,7 @@ class Agent:
             stage = "train_error"
             folds = self.split["folds"]
             limit = max(30.0, min(self.remaining - self._refit_estimate() - 10, max(90.0, 0.35 * self.time_budget)))
-            fold_scores, iterations, first, preds, fold_seconds = [], [], None, [], []
-            per_fold = needs_fit(split_target_ops(spec.get("features"))[0]) and self.feature_scope != "all"
-            for i, (fit_idx, valid_idx) in enumerate(folds):
-                fold_started = time.time()
-                if per_fold:  # статистики признаков — только по тому, что известно в момент прогноза этого фолда
-                    feats, cats, target_ops = self._plain_features(spec, self._ref_rows(fit_idx, valid_idx))
-                X, X_test = self._with_target_ops(feats, target_ops, fit_idx)
-                model = Model(spec, self.task, seed=self.seed, n_jobs=self.n_jobs)
-                model.fit(X.iloc[fit_idx], self.y.iloc[fit_idx], cats, seconds=limit / len(folds))
-                pred = model.predict(X.iloc[valid_idx])
-                value = score(self.task, self.y.iloc[valid_idx], pred)
-                if not np.isfinite(value):
-                    raise ValueError("метрика не конечна")
-                fold_scores.append(value)
-                fold_seconds.append(round(time.time() - fold_started, 2))
-                preds.append(np.asarray(pred, dtype=np.float32))
-                if model.best_iteration:
-                    iterations.append(model.best_iteration)
-                if i == 0:
-                    first = (model, X, X_test, fit_idx, valid_idx, pred)
+            fold_scores, iterations, first, preds, fold_seconds = self._train_folds(spec, folds, limit, (feats, cats, target_ops))
             value = float(np.mean(fold_scores))
             previous = self.best["score"] if self.best else None
             improved = better(value, previous, self.task.maximize)
@@ -846,7 +886,12 @@ class Agent:
         chosen = self._greedy(candidates, None, max_steps)
         single = self._blend_scores([self.best["id"]])
         blend = self._blend_scores(chosen)
-        if len(set(chosen)) < 2 or (gains and not self._consistent_gain(gains)):
+        # Временная задача: ансамбль по умолчанию — одна модель, только если ансамбль стабильно проигрывает на
+        # невиденных фолдах. Лидер по сотне опытов на тех же фолдах оптимистичен, а среднее моделей устойчивее к сдвигу.
+        by_default = self.split["kind"] == "time"
+        rejected = (self._consistent_gain([-g for g in gains]) if by_default else not self._consistent_gain(gains)) \
+            if gains else False
+        if len(set(chosen)) < 2 or rejected:
             self.final_notes.append("Ансамбль не обобщается: выигрыш на невиденных фолдах "
                                     f"{[round(g, 5) for g in gains]} — берём одну модель")
             self.log(self.final_notes[-1])
@@ -857,6 +902,84 @@ class Agent:
                                 f"выигрыш на невиденных фолдах {[round(g, 5) for g in gains]}")
         self.log(self.final_notes[-1])
         return chosen
+
+    def select_on_holdout(self) -> list[str] | None:
+        """Финал по отложенным поздним окнам (их не видел ни один опыт поиска). None — окон нет или не успели.
+
+        Короткий список обучается на отложенных окнах; сравниваются одиночные модели и два ансамбля
+        (веса жадного отбора по фолдам поиска и простое среднее списка). По умолчанию — лучший ансамбль;
+        одиночная модель берётся, только если лучше него на КАЖДОМ отложенном окне."""
+        select = self.split.get("select_folds")
+        if not select or not self.best:
+            return None
+        maximize, sign = self.task.maximize, (1 if self.task.maximize else -1)
+        ratio = self._select_ratio()
+        fit_rows = int(np.mean([len(f) for f, _ in select]))
+        done: dict[str, dict] = {}
+        skipped = []
+        for h in self._shortlist():
+            need = h["seconds"] * ratio * 1.2 + 5
+            room = self.remaining - self._refit_estimate(select=False) - 10
+            if done and room < need:
+                skipped.append(h["id"])
+                continue
+            limit = max(30.0, min(room, max(90.0, 0.35 * self.time_budget)))
+            started = time.time()
+            try:
+                scores, iterations, _, preds, _ = self._train_folds(h["spec"], select, limit)
+            except Exception as exc:  # noqa: BLE001 — кандидат выбывает, остальные сравниваются
+                self.log(f"  отложенные окна: {h['id']} не обучилась ({exc})")
+                continue
+            h["select"] = {"scores": [float(v) for v in scores], "score": float(np.mean(scores)), "fit_rows": fit_rows,
+                           "best_iteration": int(np.mean(iterations)) if iterations else None,
+                           "seconds": round(time.time() - started, 1)}
+            done[h["id"]] = {"preds": preds, **h["select"]}
+        if not done:
+            return None
+
+        def on_select(members: list[str]) -> list[float]:
+            out = []
+            for i, (_, valid_idx) in enumerate(select):
+                pred = np.mean([done[m]["preds"][i] for m in members], axis=0)
+                out.append(float(score(self.task, self.y.iloc[valid_idx], pred)))
+            return out
+
+        ids = list(done)
+        mean = lambda xs: float(np.mean(xs))  # noqa: E731
+        single_id = max(ids, key=lambda m: sign * done[m]["score"])
+        single = done[single_id]["scores"]
+        options = {}
+        if len(ids) >= 2:
+            options["greedy"] = self._greedy(ids, None, 15)   # веса — только по фолдам поиска
+            options["mean"] = ids
+        options = {k: v for k, v in options.items() if len(set(v)) >= 2}
+        scored = {k: on_select(v) for k, v in options.items()}
+        ens_name = max(scored, key=lambda k: sign * mean(scored[k])) if scored else None
+        leader = self.best["id"]
+        info = {"candidates": {m: {"search_cv": next(h["score"] for h in self.history if h["id"] == m),
+                                   "select": [round(v, 6) for v in done[m]["scores"]]} for m in ids},
+                "skipped_no_time": skipped, "leader": leader,
+                "leader_select": done.get(leader, {}).get("score"),
+                "ensembles": {k: [round(v, 6) for v in vals] for k, vals in scored.items()}}
+        choice = [single_id]
+        if ens_name is not None:
+            ens = scored[ens_name]
+            single_wins = all(sign * (a - b) > self._min_gain(b) for a, b in zip(single, ens))
+            choice = [single_id] if single_wins else options[ens_name]
+            info["choice"] = single_id if single_wins else f"ensemble:{ens_name}"
+        else:
+            info["choice"] = single_id
+        info["choice_select"] = [round(v, 6) for v in on_select(choice)]
+        self.ensemble_scores = {"select_folds": info}
+        self.journal({"kind": "final_selection", **info})
+        lead = (f"лидер поиска {leader} на отложенных окнах {info['leader_select']:.5f}"
+                if info["leader_select"] is not None else f"лидер поиска {leader} не успел")
+        self.final_notes.append(f"Выбор по отложенным окнам ({len(select)} шт., поиск их не видел): {lead}; "
+                                f"лучшая одиночная {single_id} {mean(single):.5f}; ансамбли "
+                                f"{ {k: round(mean(v), 5) for k, v in scored.items()} }; выбрано {info['choice']} "
+                                f"{mean(info['choice_select']):.5f}")
+        self.log(self.final_notes[-1])
+        return choice
 
     @staticmethod
     def _best_f1_threshold(truth_pos: np.ndarray, p: np.ndarray) -> tuple[float, float]:
@@ -921,7 +1044,10 @@ class Agent:
         feats, cats, target_ops = self._plain_features(spec)
         X, X_test = self._with_target_ops(feats, target_ops, np.arange(self.n_train))
         n_est = None
-        if record.get("best_iteration"):
+        sel = record.get("select") or {}
+        if sel.get("best_iteration") and sel.get("fit_rows"):
+            n_est = max(50, int(sel["best_iteration"] * min(self.n_train / sel["fit_rows"], 1.3)))
+        elif record.get("best_iteration"):
             scale = self.n_train / max(len(self.split["fit_idx"]), 1)
             n_est = max(50, int(record["best_iteration"] * min(scale, 1.3)))
         model = Model(spec, self.task, seed=seed, n_jobs=self.n_jobs)
@@ -936,8 +1062,15 @@ class Agent:
             self.final_members = []
             return
         by_id = {h["id"]: h for h in self.history}
+        members = None
         try:
-            members = self.select_ensemble()
+            members = self.select_on_holdout()
+        except Exception as exc:  # noqa: BLE001 — выбор финала не должен оставлять без ответа
+            self.final_notes.append(f"Выбор по отложенным окнам не удался ({type(exc).__name__}: {exc}); обычный отбор")
+            self.log(self.final_notes[-1])
+            members = None
+        try:
+            members = members or self.select_ensemble()
         except Exception as exc:
             self.final_notes.append(f"Отбор ансамбля не удался ({exc}); берём одну модель")
             self.log(self.final_notes[-1])

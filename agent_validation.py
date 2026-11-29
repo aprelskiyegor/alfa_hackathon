@@ -23,10 +23,17 @@ def _time_like_columns(train: pd.DataFrame, test: pd.DataFrame, cols: list[str])
         values_tr = pd.to_numeric(tr, errors="coerce")
         values_te = pd.to_numeric(te, errors="coerce")
         if values_tr.notna().mean() < 0.95 or values_te.notna().mean() < 0.95:
-            if tr.dtype == object and any(k in col.lower() for k in ("date", "time", "дата")):
+            # Дата строкой распознаётся по содержимому, а не по имени столбца (event_ts, created, период — тоже время)
+            if tr.dtype == object or str(tr.dtype).startswith(("string", "str")):
                 # Текст без цифр («Morning» в time_of_day) — не дата; иначе dateutil разбирает каждую строку минутами.
                 probe = tr.dropna().astype(str).head(500)
-                if probe.empty or probe.str.contains(r"\d{1,4}[-/.:]\d{1,2}").mean() < 0.9:
+                named = any(k in col.lower() for k in ("date", "time", "дата"))
+                # Имя без «date/time» — только полная дата (2025-07-20, 20.07.2025, 2025/07/20 [и время]) у ≥ 90% строк:
+                # коды «12-5», версии «1.2», телефоны и счёт «3:1» датой не считаются.
+                pattern = (r"\d{1,4}[-/.:]\d{1,2}" if named else
+                           r"\s*(\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.]\d{4})([ T]\d{1,2}:\d{2}(:\d{2}(\.\d+)?)?)?\s*")
+                hit = probe.str.contains(pattern) if named else probe.str.fullmatch(pattern)
+                if probe.empty or hit.mean() < 0.9:
                     continue
                 values_tr = pd.to_datetime(tr, errors="coerce", format="mixed")
                 values_te = pd.to_datetime(te, errors="coerce", format="mixed")
@@ -94,6 +101,64 @@ def _new_entity_column(task, train: pd.DataFrame, test: pd.DataFrame):
     return col, train[col].astype(str).fillna("__nan__").to_numpy()
 
 
+def _time_windows(values: pd.Series, n: int, idx: np.ndarray, share: float, count: int) -> list:
+    """Расширяющиеся окна «прошлое -> следующий период», от самого позднего к раннему: окно i проверяется на
+    периодах сразу перед окном i-1 и обучается на всём, что раньше. Границы — по периодам (значения не режутся)."""
+    folds, upper = [], None
+    for _ in range(max(1, count)):
+        threshold = _take_periods(values, upper, share, n)
+        if threshold is None:
+            break
+        valid_mask = ((values >= threshold) & ((values < upper) if upper is not None else True)).to_numpy()
+        fit_mask = (values < threshold).to_numpy()
+        if fit_mask.sum() < 0.3 * n or valid_mask.sum() < 0.03 * n:
+            break
+        folds.append((idx[fit_mask], idx[valid_mask]))
+        upper = threshold
+    return folds
+
+
+def _time_split(col: str, values: pd.Series, n: int, idx: np.ndarray, valid_frac: float, n_folds: int) -> dict | None:
+    """Временная валидация с отложенными периодами для выбора финала.
+
+    Сотни опытов, отобранных по одним и тем же фолдам, дают оптимистичного лидера («проклятие победителя»):
+    на временных данных лучший по CV часто хуже на следующем периоде. Поэтому, если периодов хватает
+    (≥ 3 окна), самые поздние 1–2 окна откладываются: поиск их не видит, а финал (одна модель или ансамбль)
+    выбирается по ним среди короткого списка. Если окон меньше трёх — прежняя схема, отложенных окон нет.
+    AGENT_TIME_WINDOWS — желаемое число окон (по умолчанию 4), AGENT_TIME_SELECT=0 — выключить отложенные окна."""
+    windows = max(2, int(os.getenv("AGENT_TIME_WINDOWS", 4)))
+    folds, select = [], []
+    if os.getenv("AGENT_TIME_SELECT", "1") != "0" and windows >= 3:
+        # окна поменьше, чтобы самое раннее обучение всё ещё было ≥ 40% строк. Окно округляется вверх до целых
+        # периодов: при крупных периодах (8 лет по 12%) доля 15% даёт окна по 2 года и окон не хватает —
+        # тогда пробуем окна мельче, вплоть до одного периода.
+        folds = []
+        for share in (0.6 / windows, 0.1, 0.07, 0.05):
+            share = min(valid_frac, share)
+            found = _time_windows(values, n, idx, share, windows)
+            if len(found) > len(folds):
+                folds = found
+            if len(folds) >= windows:
+                break
+        if len(folds) >= 3:
+            k = 2 if len(folds) >= 4 else 1
+            select, folds = folds[:k], folds[k:]
+        else:
+            folds = []
+    if not folds:
+        folds = _time_windows(values, n, idx, valid_frac, n_folds)
+    if not folds or not 0.05 <= len(folds[0][1]) / n <= 0.5:
+        return None
+    periods = ", ".join(f"{col}∈valid#{i + 1}: {len(v)} строк" for i, (_, v) in enumerate(folds))
+    note = (f"test целиком позже train по '{col}' (test.min > train.max) — валидация «обучение на прошлом, "
+            f"проверка на следующем периоде», {len(folds)} фолд(а) поиска ({periods}); случайный holdout был бы слишком оптимистичен")
+    if select:
+        note += (f"; {len(select)} самых поздних окна ({', '.join(str(len(v)) for _, v in select)} строк) отложены: "
+                 "поиск их не видит, по ним выбирается финал")
+    return {"kind": "time", "column": col, "folds": folds, "select_folds": select,
+            "fit_idx": folds[0][0], "valid_idx": folds[0][1], "note": note}
+
+
 def choose_split(task, train: pd.DataFrame, test: pd.DataFrame, seed: int = 42, valid_frac: float = 0.2,
                  n_folds: int = 2) -> dict:
     """Несколько фолдов: оценка по одному сплиту слишком шумная, чтобы различать гипотезы.
@@ -106,22 +171,9 @@ def choose_split(task, train: pd.DataFrame, test: pd.DataFrame, seed: int = 42, 
     # Перебираем кандидатов: если на первом (например, редкая дата из справочника) фолды не собрались,
     # пробуем следующий, а не уходим сразу в случайный k-fold.
     for col, values in _time_like_columns(train, test, task.feature_cols):
-        folds, upper = [], None
-        for _ in range(max(1, n_folds)):
-            threshold = _take_periods(values, upper, valid_frac, n)
-            if threshold is None:
-                break
-            valid_mask = ((values >= threshold) & ((values < upper) if upper is not None else True)).to_numpy()
-            fit_mask = (values < threshold).to_numpy()
-            if fit_mask.sum() < 0.3 * n or valid_mask.sum() < 0.03 * n:
-                break
-            folds.append((idx[fit_mask], idx[valid_mask]))
-            upper = threshold
-        if folds and 0.05 <= len(folds[0][1]) / n <= 0.5:
-            periods = ", ".join(f"{col}∈valid#{i + 1}: {len(v)} строк" for i, (_, v) in enumerate(folds))
-            return {"kind": "time", "column": col, "folds": folds, "fit_idx": folds[0][0], "valid_idx": folds[0][1],
-                    "note": (f"test целиком позже train по '{col}' (test.min > train.max) — валидация «обучение на прошлом, "
-                             f"проверка на следующем периоде», {len(folds)} фолд(а) ({periods}); случайный holdout был бы слишком оптимистичен")}
+        split = _time_split(col, values, n, idx, valid_frac, n_folds)
+        if split is not None:
+            return split
     group = _new_entity_column(task, train, test)
     if group is not None:
         # Сущности test (пациенты, магазины, устройства) в train не встречаются: случайный holdout кладёт строки
