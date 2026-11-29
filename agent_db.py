@@ -1308,6 +1308,13 @@ def prepare(task_path: Path | None, workdir: Path, cli: dict | None = None, log=
                     dictionary_text.setdefault(str(row[col_key]), text)
             dims.pop(name)
             _log(f"{name}: словарь данных ({len(frame)} описаний колонок) — описания переданы агенту", log)
+    # Таблица с колонкой, которая есть только в train (обычно — сам таргет): присоединять её — риск утечки
+    # таргета через справочник (фикс из ветки Рузеля).
+    train_only = set(train.columns) - set(test.columns)
+    for name, frame in list(dims.items()):
+        if train_only.intersection(frame.columns):
+            dims.pop(name)
+            _log(f"{name}: пропущена таблица с колонками, доступными только в train", log)
     joined = set()
     for _ in range(3):  # цепочки: ads -> campaigns
         progress = False

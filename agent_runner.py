@@ -326,13 +326,22 @@ class Agent:
                 fam = (h.get("spec") or {}).get("family")
                 if fam not in tops or sign * h["score"] > sign * tops[fam]["score"]:
                     tops[fam] = h
-        slowest = max([self.best["seconds"]] + [h["seconds"] for h in tops.values()][:3])
-        single = slowest / len(self.split["folds"]) * ratio * 1.3
+        # лидер обычно сам — лучший в своём семействе: без дедупликации он входил дважды и тянул медиану вверх
+        cands = {self.best["id"]: self.best}
+        cands.update({h["id"]: h for h in list(tops.values())[:3]})
+        times = [h["seconds"] for h in cands.values()]
+        per_fold = len(self.split["folds"])
+        single = max(times) / per_fold * ratio * 1.3            # гарантированный первый refit — самой медленной
+        typical = float(np.median(times)) / per_fold * ratio * 1.3  # остальные seed/члены — по типичному времени
         # финал: несколько seed и (в длинном запуске) несколько моделей ансамбля
         seeds = max(1, int(os.getenv("AGENT_FINAL_SEEDS", 3)))
         members = 3 if self.time_budget >= 1200 and len(self.fold_preds) >= 3 else 1
-        # на коротком бюджете не отдаём финалу больше трети времени: лишние seed просто не успеют
-        refit = min(single * seeds * members, max(single, self.time_budget / 3)) + 15
+        # Раньше весь финал считался как самая медленная модель × seed × члены: после пары медленных опытов
+        # (nn5, 29.11: 264 с) резерв вырастал до трети бюджета, поиск вставал на 24-й минуте, а финал выбрал быструю
+        # модель и занял 56 с — ~20 минут пропало. Лишние seed и члены финал и так делает, только если успевает
+        # (finalize пропускает их без времени), поэтому гарантируем один медленный refit, остальное — по медиане.
+        # На коротком бюджете не отдаём финалу больше трети времени: лишние seed просто не успеют.
+        refit = min(single + typical * (seeds * members - 1), max(single, self.time_budget / 3)) + 15
         return refit + (self._select_estimate() if select else 0.0)
 
     SELECT_CANDIDATES = 6
